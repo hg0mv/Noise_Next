@@ -145,7 +145,7 @@ enum { T_START, T_STOP, T_TIMELINE, T_HEATMAP, T_RANGE, T_MARK, T_LANG,
        T_CTRL, T_BK_NATIVE, T_BK_HAMLIB, T_BK_RIGCTLD, T_MODEL_FMT, T_NOMODELS, T_SELECTED,
        T_NATIVE_NOTE, T_EXT_NOTE, T_OWN_NOTE, T_PORT, T_LIST, T_BAUD_DEF, T_TEST, T_SERVER,
        T_KEEPON, T_APPLY, T_CLOSE, T_RDLG_KEYS, T_TESTING, T_NAT_OK, T_RIG_SAVED, T_SEL_MODEL,
-       T_KEEPON_NOTE,
+       T_KEEPON_NOTE, T_SETTLE, T_NSAMP, T_SAMPMS, T_LASTCYC, T_CYC_HINT,
        T_COUNT };
 
 static const char *txt[2][T_COUNT] = {
@@ -175,7 +175,7 @@ static const char *txt[2][T_COUNT] = {
     "Be", "Név", "Frekvencia (kHz)", "+ Csatorna", "Alapértékek", "Mentés", "Mégse",
     "Hibás csatornanév: 1–7 karakter, vessző nélkül, egyedi.",
     "Hibás frekvencia: 100 kHz és 56 MHz között.", "Legalább egy csatorna kell.",
-    "Ciklusidő: 1–3600 mp, riasztási küszöb: 1–60 dB.", "Add meg a soros portot.",
+    "Ciklusidő: 1–3600 mp, riasztás: 1–60 dB, várakozás: 50–5000 ms, mérések: 1–64, köztük: 20–5000 ms.", "Add meg a soros portot.",
     "Beállítások mentve.", "A beállítások nem menthetők:",
     "Naplózás közben a beállítások nem nyithatók meg.",
     "Demó: kapcsolatvesztés szimulálva (D: vissza).",
@@ -190,7 +190,9 @@ static const char *txt[2][T_COUNT] = {
     "Tab: mező   ↑↓: modell   Enter: mentés és teszt   Esc: bezár",
     "Kapcsolódás…", "FT-891 rendben – %.4f MHz, S-mérő: %s",
     "Rádió beállítások mentve.", "Válassz rádió modellt a listából.",
-    "DTR/RTS vonalról táplált CAT illesztőhöz" },
+    "DTR/RTS vonalról táplált CAT illesztőhöz",
+    "Beállási idő (ms)", "Mérés / csatorna", "Mérésköz (ms)",
+    "Utolsó ciklus hossza", "minden csatorna, kb. %d mp kell" },
   { "Start logging", "Stop", "Timeline", "Heatmap", "Range", "Mark", "Magyar",
     "Ready. Start: Start logging (Space).", "Logging", "Logging stopped, radio restored.",
     "No answer from the radio - check the port and CAT rate.",
@@ -217,7 +219,7 @@ static const char *txt[2][T_COUNT] = {
     "On", "Name", "Frequency (kHz)", "+ Channel", "Defaults", "Save", "Cancel",
     "Bad channel name: 1-7 characters, no comma, unique.",
     "Bad frequency: between 100 kHz and 56 MHz.", "At least one channel is needed.",
-    "Cycle time: 1-3600 s, alarm threshold: 1-60 dB.", "Enter the serial port.",
+    "Cycle time: 1-3600 s, alarm: 1-60 dB, wait: 50-5000 ms, readings: 1-64, apart: 20-5000 ms.", "Enter the serial port.",
     "Settings saved.", "Cannot save the settings:",
     "Settings cannot be opened while logging.",
     "Demo: simulated connection loss (D: restore).",
@@ -232,7 +234,9 @@ static const char *txt[2][T_COUNT] = {
     "Tab: next field   ↑↓: model   Enter: save and test   Esc: close",
     "Connecting…", "FT-891 OK - %.4f MHz, S-meter: %s",
     "Radio settings saved.", "Select a radio model from the list.",
-    "for a CAT interface powered from DTR/RTS" }
+    "for a CAT interface powered from DTR/RTS",
+    "Settle time (ms)", "Readings / channel", "Reading interval (ms)",
+    "Last cycle took", "all channels, needs about %d s" }
 };
 #define T(i) txt[cfg.lang][i]
 
@@ -847,8 +851,8 @@ static void nat_restore(void)
 /* Hamlib runs as rigctld: the program's own (started with the model, port and
  * speed of the Radio dialog) or one the user already runs. Same code on Linux
  * and Windows; the Windows package carries rigctld.exe in its hamlib folder. */
+/* Hamlib knows no per-band memory: only the frequency and mode at Start are restored */
 static struct { int ok; double f; char mode[16]; int width; } hsaved;
-static struct { int have; double f; char mode[16]; int width; } hbsave[MAXCH];
 
 static void rig_take_cfg(void)
 {
@@ -902,7 +906,6 @@ static int hl_begin(char *err, size_t n)
 {
     double v;
     memset(&hsaved, 0, sizeof hsaved);
-    memset(hbsave, 0, sizeof hbsave);
     if (rig_get_freq(&hsaved.f) != 0) { snprintf(err, n, "%s", T(T_NORADIO)); return -1; }
     if (rig_get_level("STRENGTH", &v) == -2) { snprintf(err, n, "%s", T(T_HL_NOSTR)); return -1; }
     if (hl_get_mode(hsaved.mode, sizeof hsaved.mode, &hsaved.width) != 0) hsaved.mode[0] = 0;
@@ -910,19 +913,15 @@ static int hl_begin(char *err, size_t n)
     return 0;
 }
 
+static int next_enabled(int from);
 static int hl_enter(int c)
 {
     char cmd[48];
     snprintf(cmd, sizeof cmd, "F %ld\n", ch[c].freq);
     if (rig_cmd(cmd) == -1) return -1;
-    sleep_ms(80);
-    if (!hbsave[c].have) {
-        hbsave[c].f = ch[c].freq;
-        if (hl_get_mode(hbsave[c].mode, sizeof hbsave[c].mode, &hbsave[c].width) != 0) hbsave[c].mode[0] = 0;
-        hbsave[c].have = 1;
-    }
-    hl_set_mode(cfg.mode, 0);                /* 0: the normal passband of the mode */
-    sleep_ms(80);
+    /* the mode once per cycle (first channel): every extra CAT command costs time
+       on slow radios (FT-857 at 9600 baud) */
+    if (c == next_enabled(0)) { sleep_ms(80); hl_set_mode(cfg.mode, 0); }   /* 0: the normal passband */
     return 0;
 }
 
@@ -938,13 +937,6 @@ static int hl_read(int *raw, double *db)
 static void hl_restore(void)
 {
     if (!hsaved.ok) return;
-    for (int c = 0; c < MAXCH; c++) {
-        if (!hbsave[c].have) continue;
-        hl_set_freq(hbsave[c].f);
-        sleep_ms(80);
-        if (hbsave[c].mode[0]) hl_set_mode(hbsave[c].mode, hbsave[c].width);
-        hbsave[c].have = 0;
-    }
     hl_set_freq(hsaved.f);
     sleep_ms(80);
     if (hsaved.mode[0]) hl_set_mode(hsaved.mode, hsaved.width);
@@ -1013,6 +1005,7 @@ enum { R_IDLE, R_WAIT, R_SETTLE, R_SAMPLE, R_LOST };
 static int    rstate = R_IDLE;
 static long   t_next, next_cycle, retry_at;
 static int    cur_ch = -1, nsamp, read_errors, cycles, retries;
+static long   cyc_start, last_cycle_ms;   /* how long the last full cycle took */
 static int    prof_dirty = 1;       /* daily profile must be recomputed */
 static double samp_db[MAXSAMP];
 static int    samp_raw[MAXSAMP];
@@ -1132,6 +1125,7 @@ static void step_logging(void)
     case R_WAIT:
         if (t < next_cycle) return;
         next_cycle = t + cfg.interval_s * 1000L;
+        cyc_start = t;
         cycles++;
         cur_ch = next_enabled(0);
         if (cur_ch < 0) { stop_logging(1, NULL); return; }
@@ -1162,7 +1156,7 @@ static void step_logging(void)
         if (nsamp < cfg.samples) return;
         record(cur_ch);
         cur_ch = next_enabled(cur_ch + 1);
-        if (cur_ch < 0) { rstate = R_WAIT; need_redraw = 1; return; }
+        if (cur_ch < 0) { last_cycle_ms = now_ms() - cyc_start; rstate = R_WAIT; need_redraw = 1; return; }
         if (radio_enter(cur_ch) < 0) { link_lost(); return; }
         t_next = now_ms() + cfg.settle_ms;
         rstate = R_SETTLE;
@@ -2125,9 +2119,10 @@ static void draw_right(void)
 
     /* value table */
     int y = my + 16 + 9 + font_s_asc + 18, rh = font_asc + 18;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         if (y + rh > ry1 - 6) break;
-        int lbl = i == 0 ? T_BASE : i == 1 ? T_DELTA : i == 2 ? T_MINMAX : i == 3 ? T_SAMPLES : T_NEXT;
+        if (i == 5 && !last_cycle_ms) break;
+        int lbl = i == 0 ? T_BASE : i == 1 ? T_DELTA : i == 2 ? T_MINMAX : i == 3 ? T_SAMPLES : i == 4 ? T_NEXT : T_LASTCYC;
         int vc = C_FG;
         if (i == 0) { if (k->has_base) { s_text(k->base, st, sizeof st); snprintf(v, sizeof v, "%s  ·  %.0f dBm", st, S9_DBM + k->base); } else snprintf(v, sizeof v, "–"); }
         else if (i == 1) {
@@ -2139,6 +2134,10 @@ static void draw_right(void)
         }
         else if (i == 2) { if (k->n24) { char a[16], b[16]; s_text(k->min24, a, sizeof a); s_text(k->max24, b, sizeof b); snprintf(v, sizeof v, "%s / %s", a, b); } else snprintf(v, sizeof v, "–"); }
         else if (i == 3) snprintf(v, sizeof v, "%d", k->n24);
+        else if (i == 5) {                    /* longer than the cycle time: the next one starts at once */
+            snprintf(v, sizeof v, "%.0f %s", last_cycle_ms / 1000.0, T(T_SEC));
+            if (last_cycle_ms > cfg.interval_s * 1000L) vc = C_AMBER;
+        }
         else {
             if (rstate == R_IDLE) snprintf(v, sizeof v, "–");
             else if (rstate == R_WAIT) { long r = (next_cycle - now_ms()) / 1000; snprintf(v, sizeof v, "%ld %s", r < 0 ? 0 : r, T(T_SEC)); }
@@ -2930,23 +2929,27 @@ enum { OG_MODE, OG_PRE, OG_ATT, OG_AGC, OG_NB, OG_N };
 
 static struct {
     int      open;
-    Field    interval, alarm;
+    Field    interval, alarm, settle, nsamp, sampms;
     int      opt[OG_N];              /* selected index per option group, -1 = none */
     int      n, en[MAXCH];
     Field    name[MAXCH], freq[MAXCH];
     int      cscroll, cvis;
-    int      focus;                  /* 0 cycle, 1 alarm, 2+2i name, 3+2i frequency; -1 none */
+    int      focus;                  /* 0 cycle, 1 alarm, 2 wait, 3 readings, 4 apart, SF+2i name, SF+1+2i frequency; -1 none */
     int      tx, ty, tw, th;         /* channel table (mouse wheel) */
     char     err[300];
 } st;
 
-static int nfields(void) { return 2 + 2 * st.n; }
+#define SF 5                         /* fields before the channel table */
+static int nfields(void) { return SF + 2 * st.n; }
 
 static Field *sfield(int id)
 {
     if (id == 0) return &st.interval;
     if (id == 1) return &st.alarm;
-    id -= 2;
+    if (id == 2) return &st.settle;
+    if (id == 3) return &st.nsamp;
+    if (id == 4) return &st.sampms;
+    id -= SF;
     if (id < 0 || id >= 2 * st.n) return NULL;
     return id % 2 ? &st.freq[id / 2] : &st.name[id / 2];
 }
@@ -2998,6 +3001,12 @@ static void open_settings(void)
     field_set(&st.interval, b, 4, FK_DIGITS);
     snprintf(b, sizeof b, "%d", cfg.alarm_db);
     field_set(&st.alarm, b, 2, FK_DIGITS);
+    snprintf(b, sizeof b, "%d", cfg.settle_ms);
+    field_set(&st.settle, b, 4, FK_DIGITS);
+    snprintf(b, sizeof b, "%d", cfg.samples);
+    field_set(&st.nsamp, b, 2, FK_DIGITS);
+    snprintf(b, sizeof b, "%d", cfg.sample_ms);
+    field_set(&st.sampms, b, 4, FK_DIGITS);
     st.opt[OG_MODE] = 0;
     for (int i = 0; i < 4; i++) if (!strcasecmp(cfg.mode, mode_opt[i])) st.opt[OG_MODE] = i;
     st.opt[OG_PRE] = index_of(onoff_val, 3, cfg.preamp);
@@ -3031,8 +3040,8 @@ static void settings_error(int text, int focus)
     snprintf(st.err, sizeof st.err, "%s", T(text));
     if (focus >= 0) {
         st.focus = focus;
-        int row = (focus - 2) / 2;
-        if (focus >= 2 && (row < st.cscroll || row >= st.cscroll + st.cvis)) st.cscroll = row;
+        int row = (focus - SF) / 2;
+        if (focus >= SF && (row < st.cscroll || row >= st.cscroll + st.cvis)) st.cscroll = row;
     }
 }
 
@@ -3041,16 +3050,20 @@ static void settings_save(void)
     int iv = atoi(st.interval.s), al = atoi(st.alarm.s);
     if (iv < 1 || iv > 3600) { settings_error(T_ERR_NUM, 0); return; }
     if (al < 1 || al > 60) { settings_error(T_ERR_NUM, 1); return; }
+    int se = atoi(st.settle.s), ns = atoi(st.nsamp.s), sm = atoi(st.sampms.s);
+    if (se < 50 || se > 5000) { settings_error(T_ERR_NUM, 2); return; }
+    if (ns < 1 || ns > MAXSAMP) { settings_error(T_ERR_NUM, 3); return; }
+    if (sm < 20 || sm > 5000) { settings_error(T_ERR_NUM, 4); return; }
     if (st.n < 1) { settings_error(T_ERR_NOCH, -1); return; }
     ChanDef cd[MAXCH];
     for (int i = 0; i < st.n; i++) {
         snprintf(cd[i].name, sizeof cd[i].name, "%.7s", st.name[i].s);
         trim(cd[i].name);
-        if (!cd[i].name[0] || strchr(cd[i].name, ',')) { settings_error(T_ERR_NAME, 2 + 2 * i); return; }
+        if (!cd[i].name[0] || strchr(cd[i].name, ',')) { settings_error(T_ERR_NAME, SF + 2 * i); return; }
         for (int j = 0; j < i; j++)
-            if (!strcmp(cd[j].name, cd[i].name)) { settings_error(T_ERR_NAME, 2 + 2 * i); return; }
+            if (!strcmp(cd[j].name, cd[i].name)) { settings_error(T_ERR_NAME, SF + 2 * i); return; }
         cd[i].freq = parse_khz(st.freq[i].s);
-        if (cd[i].freq <= 100000 || cd[i].freq > 56000000) { settings_error(T_ERR_FREQ, 3 + 2 * i); return; }
+        if (cd[i].freq <= 100000 || cd[i].freq > 56000000) { settings_error(T_ERR_FREQ, SF + 1 + 2 * i); return; }
         cd[i].enabled = st.en[i];
     }
 
@@ -3063,6 +3076,9 @@ static void settings_save(void)
     snprintf(cfg.mode, sizeof cfg.mode, "%s", mode_opt[st.opt[OG_MODE] >= 0 ? st.opt[OG_MODE] : 0]);
     cfg.interval_s = iv;
     cfg.alarm_db = al;
+    cfg.settle_ms = se;
+    cfg.samples = ns;
+    cfg.sample_ms = sm;
     if (st.opt[OG_PRE] >= 0) cfg.preamp = onoff_val[st.opt[OG_PRE]];
     if (st.opt[OG_ATT] >= 0) cfg.att = onoff_val[st.opt[OG_ATT]];
     if (st.opt[OG_AGC] >= 0) cfg.agc = agc_val[st.opt[OG_AGC]];
@@ -3118,7 +3134,7 @@ static void draw_settings(void)
     draw_caps(lx, y + font_asc, T(T_RADIO));
     y += font_asc + 8;
     {
-        int bh = 76;
+        int bh = 70;
         fg(C_SCOPE);
         gfx_fill_rect(lx, y, lwid, bh);
         draw_frame(lx, y, lwid, bh, C_BEZ_HI);
@@ -3130,32 +3146,44 @@ static void draw_settings(void)
         radio_summary(sum, sizeof sum, 1);
         fit_text(FONT_NORMAL, sum, lwid - 24, s, sizeof s);
         fg(C_DIM);
-        draw_text(lx + 12, y + 44 + font_asc, s);
+        draw_text(lx + 12, y + 40 + font_asc, s);
         y += bh + 8;
     }
     int rbw = text_w(T(T_RADIO_BTN)) + 30;
     draw_key(lx, y, rbw, 30, C_KEY, 1, T(T_RADIO_BTN), -1, 1);
     add_reg(lx, y, rbw, 30, RG_RADIO);
-    y += 30 + 22;
+    y += 30 + 16;
 
     /* measuring options */
     const char *oo_l[3] = { T(T_DISABLED), T(T_ENABLED), T(T_KEEP) };
     const char *agc_l[4] = { T(T_FAST), T(T_MID), T(T_SLOW), T(T_KEEP) };
-    int labels[] = { T_INTERVAL, T_ALARMDB, T_MODE, T_PREAMP, T_ATT, T_AGC, T_NB };
+    int labels[] = { T_INTERVAL, T_ALARMDB, T_SETTLE, T_NSAMP, T_SAMPMS, T_MODE, T_PREAMP, T_ATT, T_AGC, T_NB };
     int labw = 0;
-    for (int i = 0; i < 7; i++) if (text_w(T(labels[i])) > labw) labw = text_w(T(labels[i]));
+    for (int i = 0; i < 10; i++) if (text_w(T(labels[i])) > labw) labw = text_w(T(labels[i]));
     labw += 18;
-    int rs = 38;
-    fg(C_DIM);
-    draw_text(lx, y + (30 + font_asc) / 2 - 1, T(T_INTERVAL));
-    draw_field(&st.interval, lx + labw, y, 90, 30, st.focus == 0);
-    add_reg(lx + labw, y, 90, 30, RG_FIELD + 0);
-    y += rs;
-    fg(C_DIM);
-    draw_text(lx, y + (30 + font_asc) / 2 - 1, T(T_ALARMDB));
-    draw_field(&st.alarm, lx + labw, y, 90, 30, st.focus == 1);
-    add_reg(lx + labw, y, 90, 30, RG_FIELD + 1);
-    y += rs;
+    int rs = 35;
+    {
+        Field *nf[5] = { &st.interval, &st.alarm, &st.settle, &st.nsamp, &st.sampms };
+        int nl[5] = { T_INTERVAL, T_ALARMDB, T_SETTLE, T_NSAMP, T_SAMPMS };
+        for (int f = 0; f < 5; f++) {
+            fg(C_DIM);
+            draw_text(lx, y + (30 + font_asc) / 2 - 1, T(nl[f]));
+            draw_field(nf[f], lx + labw, y, 80, 30, st.focus == f);
+            add_reg(lx + labw, y, 80, 30, RG_FIELD + f);
+            if (f == 0) {                     /* what one cycle takes with these numbers */
+                int en = 0;
+                for (int c = 0; c < st.n; c++) en += st.en[c];
+                long ms = (long)en * (atoi(st.settle.s) + 150 + (long)atoi(st.nsamp.s) * (atoi(st.sampms.s) + 60));
+                if (last_cycle_ms > ms) ms = last_cycle_ms;   /* measured: the radio may be slower */
+                char h[80];
+                snprintf(h, sizeof h, T(T_CYC_HINT), (int)((ms + 500) / 1000));
+                fit_text(FONT_NORMAL, h, lwid - labw - 92, s, sizeof s);
+                fg(atoi(st.interval.s) * 1000L < ms ? C_AMBER : C_DIM);
+                draw_text(lx + labw + 92, y + (30 + font_asc) / 2 - 1, s);
+            }
+            y += rs;
+        }
+    }
     option_row(lx, y, labw, lwid, T(T_MODE), OG_MODE, mode_opt, 4); y += rs;
     option_row(lx, y, labw, lwid, T(T_PREAMP), OG_PRE, oo_l, 3); y += rs;
     option_row(lx, y, labw, lwid, T(T_ATT), OG_ATT, oo_l, 3); y += rs;
@@ -3191,10 +3219,10 @@ static void draw_settings(void)
         add_reg(rx, ry, enw, 26, RG_CHEN + i);
         fg(C_CH0 + i % NCHCOL);
         gfx_fill_rect(xn - 4, ry + 4, 2, 18);
-        draw_field(&st.name[i], xn, ry, namew, 26, st.focus == 2 + 2 * i);
-        add_reg(xn, ry, namew, 26, RG_FIELD + 2 + 2 * i);
-        draw_field(&st.freq[i], xf, ry, freqw, 26, st.focus == 3 + 2 * i);
-        add_reg(xf, ry, freqw, 26, RG_FIELD + 3 + 2 * i);
+        draw_field(&st.name[i], xn, ry, namew, 26, st.focus == SF + 2 * i);
+        add_reg(xn, ry, namew, 26, RG_FIELD + SF + 2 * i);
+        draw_field(&st.freq[i], xf, ry, freqw, 26, st.focus == SF + 1 + 2 * i);
+        add_reg(xf, ry, freqw, 26, RG_FIELD + SF + 1 + 2 * i);
         draw_key(xd, ry, delw, 26, C_KEY_STOP, 1, "×", -1, 1);
         add_reg(xd, ry, delw, 26, RG_CHDEL + i);
     }
@@ -3224,8 +3252,8 @@ static void draw_settings(void)
 static void settings_focus(int id)
 {
     st.focus = id;
-    if (id >= 2) {
-        int row = (id - 2) / 2;
+    if (id >= SF) {
+        int row = (id - SF) / 2;
         if (row < st.cscroll) st.cscroll = row;
         if (row >= st.cscroll + st.cvis) st.cscroll = row - st.cvis + 1;
     }
@@ -3248,7 +3276,7 @@ static void settings_click(int x, int y)
     } else switch (id) {
     case RG_RADIO: open_radio_dialog(); break;
     case RG_ADD:
-        if (st.n < MAXCH) { set_row(st.n, "", 0, 1); st.n++; settings_focus(2 + 2 * (st.n - 1)); }
+        if (st.n < MAXCH) { set_row(st.n, "", 0, 1); st.n++; settings_focus(SF + 2 * (st.n - 1)); }
         break;
     case RG_DEF:    settings_defaults(); break;
     case RG_SAVE:   settings_save(); break;
@@ -3263,9 +3291,9 @@ static void settings_key(int k)
     if (k == KEY_ENTER) { settings_save(); return; }
     if (k == KEY_TAB) { settings_focus(st.focus < 0 ? 0 : (st.focus + 1) % nf); return; }
     if (k == KEY_BACKTAB) { settings_focus(st.focus <= 0 ? nf - 1 : st.focus - 1); return; }
-    if ((k == KEY_UP || k == KEY_DOWN) && st.focus >= 2) {
+    if ((k == KEY_UP || k == KEY_DOWN) && st.focus >= SF) {
         int id = st.focus + (k == KEY_UP ? -2 : 2);
-        if (id >= 2 && id < nf) settings_focus(id);
+        if (id >= SF && id < nf) settings_focus(id);
         return;
     }
     Field *f = st.focus >= 0 ? sfield(st.focus) : NULL;

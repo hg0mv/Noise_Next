@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Settings window: settle time, readings per channel and the time between readings can be set (`settle_ms`, `samples`, `sample_ms`); slow CAT interfaces need more than 100 ms. Next to the cycle time the window shows how long one round over all channels takes
+- The right panel shows how long the last cycle took, in amber when it is longer than the cycle time (the next cycle then starts at once)
+- Hamlib: the mode is set once per cycle and Stop restores only the frequency and mode of Start (Hamlib has no per-band memory), so slow radios (FT-857 at 9600 baud) switch bands and stop faster
 - Radio / CAT window (C, or Settings → Radio / CAT…), taken over from SSTV Next: built-in FT-891 CAT, Hamlib through the program's own `rigctld` with a searchable model list (any radio Hamlib knows), or a `rigctld` that already runs; serial port list, CAT rate (Hamlib: *Default*), DTR/RTS kept on, and *Save and test* that connects at once and shows the frequency and the S-meter
 - Hamlib now runs as `rigctld` instead of being linked in: no special build (`make HAMLIB=1` is gone), and it works on Windows too. The Windows package carries Hamlib 4.6.5 in its `hamlib` folder
 - Reconnect works with Hamlib as well: the program's rigctld is restarted when the radio is back
