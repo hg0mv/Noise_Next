@@ -52,7 +52,8 @@ void ser_flush_input(void);
 void ser_write_emergency(const char *s);   /* best effort, safe from signal handlers */
 
 /* ---- drawing (all coordinates in window pixels, y grows downward) ---- */
-enum { FONT_NORMAL = 0, FONT_BOLD = 1 };
+/* FONT_SMALL: section labels, FONT_LARGE: the big numeric readout */
+enum { FONT_NORMAL = 0, FONT_BOLD = 1, FONT_SMALL = 2, FONT_LARGE = 3, FONT_COUNT };
 
 void gfx_color(int idx);                /* index into the app colour table */
 void gfx_lw(int width);                 /* solid line, flat caps */

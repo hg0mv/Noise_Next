@@ -8,6 +8,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/Xft/Xft.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,12 +226,21 @@ static Pixmap   back;
 static GC       gc;
 static XFontSet fs[2];
 static XFontStruct *fallback_font;
-static int      asc[2] = { 12, 12 };
+static int      asc[FONT_COUNT] = { 12, 12, 10, 40 };
+/* anti-aliased fonts (Xft); the core font sets above are only a fallback */
+static XftDraw *xd;
+static XftFont *xf[FONT_COUNT];
+static XftColor *xcol;
+static int     *xcol_ok;
+static int      cur_col;
+static Visual  *vis;
+static Colormap cmap;
+static const char **col_names;
 static int      ww, wh, depth;
 static unsigned long *pix;
 static int      npix;
 
-void gfx_color(int idx) { if (idx >= 0 && idx < npix) XSetForeground(dpy, gc, pix[idx]); }
+void gfx_color(int idx) { if (idx >= 0 && idx < npix) { XSetForeground(dpy, gc, pix[idx]); cur_col = idx; } }
 void gfx_lw(int w)       { XSetLineAttributes(dpy, gc, w, LineSolid, CapButt, JoinMiter); }
 void gfx_lw_round(int w) { XSetLineAttributes(dpy, gc, w, LineSolid, CapRound, JoinRound); }
 void gfx_dash(void)      { XSetLineAttributes(dpy, gc, 1, LineOnOffDash, CapButt, JoinMiter); }
@@ -240,10 +250,23 @@ void gfx_line(int x0, int y0, int x1, int y1)  { XDrawLine(dpy, back, gc, x0, y0
 void gfx_arc(int x, int y, int w, int h, int a, int e) { XDrawArc(dpy, back, gc, x, y, w, h, a, e); }
 void gfx_fill_ellipse(int x, int y, int w, int h) { XFillArc(dpy, back, gc, x, y, w, h, 0, 360 * 64); }
 
-static XFontSet pick(int f) { return fs[f] ? fs[f] : fs[0]; }
+static XFontSet pick(int f) { return (f == FONT_BOLD || f == FONT_LARGE) && fs[1] ? fs[1] : fs[0]; }
+
+static XftColor *xft_color(void)
+{
+    if (!xcol_ok[cur_col])
+        xcol_ok[cur_col] = XftColorAllocName(dpy, vis, cmap, col_names[cur_col], &xcol[cur_col]) ? 1 : -1;
+    return xcol_ok[cur_col] > 0 ? &xcol[cur_col] : NULL;
+}
 
 void gfx_text(int f, int x, int y, const char *s)
 {
+    if (f < 0 || f >= FONT_COUNT) f = FONT_NORMAL;
+    XftColor *c;
+    if (xf[f] && xd && (c = xft_color()) != NULL) {
+        XftDrawStringUtf8(xd, c, xf[f], x, y, (const FcChar8 *)s, (int)strlen(s));
+        return;
+    }
     XFontSet set = pick(f);
     if (set) Xutf8DrawString(dpy, back, set, gc, x, y, s, (int)strlen(s));
     else     XDrawString(dpy, back, gc, x, y, s, (int)strlen(s));
@@ -251,12 +274,18 @@ void gfx_text(int f, int x, int y, const char *s)
 
 int gfx_text_w(int f, const char *s)
 {
+    if (f < 0 || f >= FONT_COUNT) f = FONT_NORMAL;
+    if (xf[f]) {
+        XGlyphInfo gi;
+        XftTextExtentsUtf8(dpy, xf[f], (const FcChar8 *)s, (int)strlen(s), &gi);
+        return gi.xOff;
+    }
     XFontSet set = pick(f);
     if (set) return Xutf8TextEscapement(set, s, (int)strlen(s));
     return XTextWidth(fallback_font, s, (int)strlen(s));
 }
 
-int gfx_font_ascent(int f) { return asc[f]; }
+int gfx_font_ascent(int f) { return (f >= 0 && f < FONT_COUNT) ? asc[f] : asc[0]; }
 
 void gfx_present(void)
 {
@@ -383,6 +412,24 @@ int plat_run(const PlatWindow *pw)
         asc[0] = fallback_font->ascent;
     } else asc[0] = fontset_ascent(fs[0], 12);
     asc[1] = fontset_ascent(fs[1], asc[0]);
+    asc[2] = asc[0];
+    asc[3] = asc[1];
+
+    /* Inter if installed, otherwise whatever sans-serif fontconfig finds */
+    static const char *xft_names[FONT_COUNT] = {
+        "Inter,DejaVu Sans,sans-serif:pixelsize=14",
+        "Inter,DejaVu Sans,sans-serif:pixelsize=15:weight=semibold",
+        "Inter,DejaVu Sans,sans-serif:pixelsize=11:weight=semibold",
+        "Inter Display,Inter,DejaVu Sans,sans-serif:pixelsize=50:weight=medium" };
+    vis = DefaultVisual(dpy, scr);
+    cmap = cm;
+    col_names = pw->colors;
+    xcol = calloc((size_t)npix, sizeof *xcol);
+    xcol_ok = calloc((size_t)npix, sizeof *xcol_ok);
+    for (int i = 0; i < FONT_COUNT; i++) {
+        xf[i] = XftFontOpenName(dpy, scr, xft_names[i]);
+        if (xf[i]) asc[i] = xf[i]->ascent;
+    }
 
     ww = pw->width; wh = pw->height;
     win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, ww, wh, 0, pix[pw->bg_color], pix[pw->bg_color]);
@@ -399,6 +446,7 @@ int plat_run(const PlatWindow *pw)
     gc = XCreateGC(dpy, win, 0, NULL);
     if (fallback_font) XSetFont(dpy, gc, fallback_font->fid);
     back = XCreatePixmap(dpy, win, ww, wh, depth);
+    xd = XftDrawCreate(dpy, back, vis, cmap);
 
     /* input method: gives UTF-8 text for typed keys (accents, dead keys) */
     XSetLocaleModifiers("");
@@ -426,6 +474,7 @@ int plat_run(const PlatWindow *pw)
                     ww = ev.xconfigure.width; wh = ev.xconfigure.height;
                     XFreePixmap(dpy, back);
                     back = XCreatePixmap(dpy, win, ww, wh, depth);
+                    if (xd) XftDrawChange(xd, back);
                     app_resize(ww, wh);
                 }
                 break;
@@ -469,6 +518,11 @@ int plat_run(const PlatWindow *pw)
 
     if (xic) XDestroyIC(xic);
     if (xim) XCloseIM(xim);
+    if (xd) XftDrawDestroy(xd);
+    for (int i = 0; i < FONT_COUNT; i++) if (xf[i]) XftFontClose(dpy, xf[i]);
+    for (int i = 0; i < npix; i++) if (xcol_ok[i] > 0) XftColorFree(dpy, vis, cmap, &xcol[i]);
+    free(xcol);
+    free(xcol_ok);
     for (int i = 0; i < 2; i++) if (fs[i]) XFreeFontSet(dpy, fs[i]);
     XFreePixmap(dpy, back);
     XFreeGC(dpy, gc);

@@ -263,8 +263,8 @@ static int      ncols, cur_col;
 static int      pen_w = 1, pen_style;    /* 0 = flat, 1 = round, 2 = dash */
 static int      pen_dirty = 1;
 static HPEN     cur_pen;
-static HFONT    fonts[2];
-static int      asc[2] = { 12, 12 };
+static HFONT    fonts[FONT_COUNT];
+static int      asc[FONT_COUNT] = { 12, 12, 10, 40 };
 
 static COLORREF parse_color(const char *s)
 {
@@ -358,6 +358,7 @@ static int to_wide(const char *s, wchar_t *buf, int n)
 void gfx_text(int f, int x, int y, const char *s)
 {
     wchar_t buf[512];
+    if (f < 0 || f >= FONT_COUNT) f = FONT_NORMAL;
     int len = to_wide(s, buf, 512);
     SelectObject(memdc, fonts[f] ? fonts[f] : fonts[0]);
     TextOutW(memdc, x, y, buf, len);
@@ -367,13 +368,14 @@ int gfx_text_w(int f, const char *s)
 {
     wchar_t buf[512];
     SIZE sz = { 0, 0 };
+    if (f < 0 || f >= FONT_COUNT) f = FONT_NORMAL;
     int len = to_wide(s, buf, 512);
     SelectObject(memdc, fonts[f] ? fonts[f] : fonts[0]);
     GetTextExtentPoint32W(memdc, buf, len, &sz);
     return (int)sz.cx;
 }
 
-int gfx_font_ascent(int f) { return asc[f]; }
+int gfx_font_ascent(int f) { return (f >= 0 && f < FONT_COUNT) ? asc[f] : asc[0]; }
 
 void gfx_present(void)
 {
@@ -526,11 +528,11 @@ static void make_dpi_aware(void)
     if (fn) fn();
 }
 
-static HFONT make_font(int px, int weight)
+static HFONT make_font(int px, int weight, const wchar_t *face)
 {
     return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                       DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                       DEFAULT_PITCH | FF_SWISS, face);
 }
 
 int plat_run(const PlatWindow *pw)
@@ -574,9 +576,11 @@ int plat_run(const PlatWindow *pw)
     SetBkMode(memdc, TRANSPARENT);
     SetTextAlign(memdc, TA_BASELINE | TA_LEFT);
 
-    fonts[0] = make_font(15, FW_NORMAL);
-    fonts[1] = make_font(18, FW_BOLD);
-    for (int i = 0; i < 2; i++) {
+    fonts[FONT_NORMAL] = make_font(15, FW_NORMAL, L"Segoe UI");
+    fonts[FONT_BOLD]   = make_font(16, FW_SEMIBOLD, L"Segoe UI");
+    fonts[FONT_SMALL]  = make_font(12, FW_SEMIBOLD, L"Segoe UI");
+    fonts[FONT_LARGE]  = make_font(54, FW_NORMAL, L"Bahnschrift");   /* Windows 10+, DIN-like digits */
+    for (int i = 0; i < FONT_COUNT; i++) {
         TEXTMETRICW tm;
         SelectObject(memdc, fonts[i]);
         if (GetTextMetricsW(memdc, &tm)) asc[i] = (int)tm.tmAscent;
@@ -605,7 +609,7 @@ int plat_run(const PlatWindow *pw)
     if (cur_pen) { SelectObject(memdc, GetStockObject(BLACK_PEN)); DeleteObject(cur_pen); }
     if (oldbmp) SelectObject(memdc, oldbmp);
     if (membmp) DeleteObject(membmp);
-    for (int i = 0; i < 2; i++) if (fonts[i]) DeleteObject(fonts[i]);
+    for (int i = 0; i < FONT_COUNT; i++) if (fonts[i]) DeleteObject(fonts[i]);
     for (int i = 0; i < ncols; i++) DeleteObject(brushes[i]);
     DeleteDC(memdc);
     free(cols);

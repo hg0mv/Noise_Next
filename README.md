@@ -148,7 +148,7 @@ Then `backend=hamlib` and `rig_model=` in the config. Hamlib reports the S-meter
 ## Building from source
 
 ```
-sudo apt install build-essential libx11-dev       # Linux
+sudo apt install build-essential libx11-dev libxft-dev   # Linux
 make
 
 sudo apt install mingw-w64 zip                    # Windows, cross-compiled on Ubuntu

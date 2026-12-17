@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New look: modern instrument style. Flat graphite panels with a cyan accent, a large numeric dBm readout, a segmented bar-graph S-meter instead of the analogue dial and 7-segment display, status chips in the top bar, a clearer graticule
+- Linux: anti-aliased text through Xft (Inter if installed, otherwise the system sans-serif). Building now needs `libxft-dev`
+- Windows: Bahnschrift for the large readout (Windows 10 and later), Segoe UI elsewhere
+
 ## 0.2-beta – 2026-12-17
 
 - Automatic reconnect: a lost CAT connection no longer stops logging. The port is reopened every 10 seconds, the radio settings saved at Start are kept, and the outage is written to the events file as automatic markers (`automatic` = 2 lost, 3 restored). The timeline shades the outage and breaks the line
