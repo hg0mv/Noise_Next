@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Radio / CAT window (C, or Settings → Radio / CAT…), taken over from SSTV Next: built-in FT-891 CAT, Hamlib through the program's own `rigctld` with a searchable model list (any radio Hamlib knows), or a `rigctld` that already runs; serial port list, CAT rate (Hamlib: *Default*), DTR/RTS kept on, and *Save and test* that connects at once and shows the frequency and the S-meter
+- Hamlib now runs as `rigctld` instead of being linked in: no special build (`make HAMLIB=1` is gone), and it works on Windows too. The Windows package carries Hamlib 4.6.5 in its `hamlib` folder
+- Reconnect works with Hamlib as well: the program's rigctld is restarted when the radio is back
+- New config keys: `backend=rigctld`, `rig_name`, `rig_server`, `dtr_on`, `rts_on`
+- The Settings window shows the radio in a summary box; port and CAT rate moved to the Radio / CAT window
 - New look: modern instrument style. Flat graphite panels with a cyan accent, a large numeric dBm readout, a segmented bar-graph S-meter instead of the analogue dial and 7-segment display, status chips in the top bar, a clearer graticule
 - Linux: anti-aliased text through Xft (Inter if installed, otherwise the system sans-serif). Building now needs `libxft-dev`
 - Windows: Bahnschrift for the large readout (Windows 10 and later), Segoe UI elsewhere

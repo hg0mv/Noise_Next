@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * Noise Next - HF noise floor logger for the Yaesu FT-891 (optional Hamlib)
+ * Noise Next - HF noise floor logger for the Yaesu FT-891 (other radios through Hamlib)
  *
  * Working principle: the program steps through a list of quiet channels
  * (usually one per band), takes several S-meter readings on each and
@@ -18,6 +18,7 @@
  *
  * Files:
  *   noisenext.c   - logic and user interface (platform independent)
+ *   rig.c, rig.h  - Hamlib rigctld control (taken over from SSTV Next)
  *   platform.h    - platform layer
  *   plat_x11.c    - Linux: X11 + termios
  *   plat_win32.c  - Windows: Win32 GDI + COM port
@@ -32,12 +33,11 @@
 #include <signal.h>
 #include <time.h>
 #include <locale.h>
+#include <ctype.h>
 #ifndef _WIN32
 #include <langinfo.h>
 #endif
-#ifdef USE_HAMLIB
-#include <hamlib/rig.h>
-#endif
+#include "rig.h"
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -60,13 +60,16 @@ const char *plat_app_name = "noisenext";
 /* Settings                                                           */
 /* ================================================================== */
 
-enum { BK_NATIVE, BK_HAMLIB };
+enum { BK_NATIVE, BK_HAMLIB, BK_RIGCTLD };   /* built-in FT-891 CAT, own rigctld, a running rigctld */
 
 static struct {
     char port[256];
     int  baud;
     int  backend;
     int  rig_model;
+    char rig_name[80];   /* "Yaesu FT-891" from the Hamlib model list */
+    char server[80];     /* host:port of a running rigctld ("" = 127.0.0.1:4532) */
+    int  dtr_on, rts_on; /* Hamlib: keep DTR / RTS high (interface powered from the port) */
     int  lang;           /* 0 = Hungarian, 1 = English (default) */
     int  demo;
     char mode[8];        /* USB, LSB, CW, AM */
@@ -80,7 +83,7 @@ static struct {
     int  att;            /* -1 keep, 0 off, 1 on */
     int  agc;            /* -1 keep, 1 fast, 2 mid, 3 slow */
     int  nb;             /* -1 keep, 0 off, 1 on (also NR) */
-} cfg = { "", 38400, BK_NATIVE, 1036, 1, 0, "USB", 60, 400, 10, 100, 20, 10, 0, 0, 3, 0 };
+} cfg = { "", 38400, BK_NATIVE, 1036, "Yaesu FT-891", "", 0, 0, 1, 0, "USB", 60, 400, 10, 100, 20, 10, 0, 0, 3, 0 };
 
 typedef struct {
     char   name[8];
@@ -129,7 +132,7 @@ enum { T_START, T_STOP, T_TIMELINE, T_HEATMAP, T_RANGE, T_MARK, T_LANG,
        T_READY, T_LOGGING, T_STOPPED, T_NORADIO, T_NOPORT, T_CATERR,
        T_CHANNELS, T_NOW, T_BASE, T_DELTA, T_MINMAX, T_SAMPLES, T_NEXT,
        T_CYCLE, T_ALARM, T_NODATA, T_LOGDIR, T_MARKED, T_HINT, T_HEAT_TITLE,
-       T_TIME_TITLE, T_LEGEND, T_RX_ONLY, T_HL_NOTBUILT, T_HL_MODEL, T_HL_OPEN,
+       T_TIME_TITLE, T_LEGEND, T_RX_ONLY, T_RIG_BUSY, T_RADIO, T_RADIO_BTN,
        T_HL_NOSTR, T_ENABLED, T_DISABLED, T_SEC, T_LOGERR, T_DEMO_NOTE, T_EST,
        T_VIEW, T_PROFILE, T_PROF_TITLE, T_SAMPLES_N,
        T_LINK_LOST, T_LINK_OK, T_RECONN_FMT, T_NOT_RESTORED,
@@ -139,6 +142,10 @@ enum { T_START, T_STOP, T_TIMELINE, T_HEATMAP, T_RANGE, T_MARK, T_LANG,
        T_ON_CH, T_NAME, T_FREQ, T_ADD, T_DEFAULTS, T_SAVE, T_CANCEL,
        T_ERR_NAME, T_ERR_FREQ, T_ERR_NOCH, T_ERR_NUM, T_ERR_PORT, T_SAVED, T_SAVE_ERR,
        T_NOSET_LOG, T_DEMO_DROP, T_SET_KEYS,
+       T_CTRL, T_BK_NATIVE, T_BK_HAMLIB, T_BK_RIGCTLD, T_MODEL_FMT, T_NOMODELS, T_SELECTED,
+       T_NATIVE_NOTE, T_EXT_NOTE, T_OWN_NOTE, T_PORT, T_LIST, T_BAUD_DEF, T_TEST, T_SERVER,
+       T_KEEPON, T_APPLY, T_CLOSE, T_RDLG_KEYS, T_TESTING, T_NAT_OK, T_RIG_SAVED, T_SEL_MODEL,
+       T_KEEPON_NOTE,
        T_COUNT };
 
 static const char *txt[2][T_COUNT] = {
@@ -148,11 +155,11 @@ static const char *txt[2][T_COUNT] = {
     "Nem nyitható meg a soros port", "CAT hiba – naplózás leállítva.",
     "Csatornák", "Most", "Alapszint (24 ó medián)", "Eltérés", "Min / max (24 ó)",
     "Minták (24 ó)", "Következő ciklus", "ciklus", "RIASZTÁS", "nincs adat",
-    "Naplók", "Jelölő elhelyezve", "Szóköz: start/stop  M: jelölő  V: nézet  R: tartomány  E: csatorna be/ki  S: beállítások  Q: kilépés",
+    "Naplók", "Jelölő elhelyezve", "Szóköz: start/stop  M: jelölő  V: nézet  R: tartomány  E: csatorna be/ki  S: beállítások  C: rádió  Q: kilépés",
     "Hőtérkép – zajszint csatornánként az idő függvényében", "Idővonal – zajszint",
     "S-skála", "A program csak vesz, nem ad.",
-    "Ez a változat Hamlib nélkül készült. Fordítsd így: make HAMLIB=1",
-    "Hamlib: ismeretlen rádió modell", "Hamlib: nem nyitható meg a rádió",
+    "A rádió kapcsolat épp indul – próbáld újra egy pillanat múlva.",
+    "Rádió / CAT", "Rádió / CAT…",
     "Ez a rádió a Hamlibben nem tud S-mérőt olvasni.",
     "be", "ki", "mp", "Naplófájl nem írható:", "Demó: az elmúlt 24 óra szimulált adat.",
     "becsült",
@@ -172,18 +179,29 @@ static const char *txt[2][T_COUNT] = {
     "Beállítások mentve.", "A beállítások nem menthetők:",
     "Naplózás közben a beállítások nem nyithatók meg.",
     "Demó: kapcsolatvesztés szimulálva (D: vissza).",
-    "Tab: következő mező   Enter: mentés   Esc: mégse" },
+    "Tab: következő mező   Enter: mentés   Esc: mégse",
+    "Vezérlés", "FT-891 (beépített)", "Hamlib", "rigctld (futó)",
+    "Rádió modell – gépelj a kereséshez   (%d / %d)",
+    "Nincs modell lista: a Hamlib rigctl nem található. Linuxon: sudo apt install libhamlib-utils",
+    "Kiválasztva", "csak FT-891, Hamlib nélkül",
+    "modell: a rigctld-ben", "saját rigctld, bármely rádió",
+    "Port", "Lista", "Alap", "Teszt", "Szerver",
+    "Folyamatosan be", "Mentés és teszt", "Bezár",
+    "Tab: mező   ↑↓: modell   Enter: mentés és teszt   Esc: bezár",
+    "Kapcsolódás…", "FT-891 rendben – %.4f MHz, S-mérő: %s",
+    "Rádió beállítások mentve.", "Válassz rádió modellt a listából.",
+    "DTR/RTS vonalról táplált CAT illesztőhöz" },
   { "Start logging", "Stop", "Timeline", "Heatmap", "Range", "Mark", "Magyar",
     "Ready. Start: Start logging (Space).", "Logging", "Logging stopped, radio restored.",
     "No answer from the radio - check the port and CAT rate.",
     "Cannot open serial port", "CAT error - logging stopped.",
     "Channels", "Now", "Baseline (24 h median)", "Difference", "Min / max (24 h)",
     "Samples (24 h)", "Next cycle", "cycle", "ALARM", "no data",
-    "Logs", "Marker placed", "Space: start/stop  M: mark  V: view  R: range  E: channel on/off  S: settings  Q: quit",
+    "Logs", "Marker placed", "Space: start/stop  M: mark  V: view  R: range  E: channel on/off  S: settings  C: radio  Q: quit",
     "Heatmap - noise floor per channel over time", "Timeline - noise floor",
     "S scale", "The program only receives, it never transmits.",
-    "This build has no Hamlib. Build with: make HAMLIB=1",
-    "Hamlib: unknown rig model", "Hamlib: cannot open the radio",
+    "The radio link is starting - try again in a moment.",
+    "Radio / CAT", "Radio / CAT…",
     "This radio cannot read the S-meter through Hamlib.",
     "on", "off", "s", "Cannot write log file:", "Demo: the last 24 hours are simulated data.",
     "estimate",
@@ -203,7 +221,18 @@ static const char *txt[2][T_COUNT] = {
     "Settings saved.", "Cannot save the settings:",
     "Settings cannot be opened while logging.",
     "Demo: simulated connection loss (D: restore).",
-    "Tab: next field   Enter: save   Esc: cancel" }
+    "Tab: next field   Enter: save   Esc: cancel",
+    "Control", "FT-891 (built-in)", "Hamlib", "rigctld (running)",
+    "Radio model - type to search   (%d of %d)",
+    "No model list: Hamlib rigctl not found. Linux: sudo apt install libhamlib-utils",
+    "Selected", "FT-891 only, no Hamlib needed",
+    "the model is set in that rigctld", "own rigctld, any radio",
+    "Port", "List", "Default", "Test", "Server",
+    "Keep on", "Save and test", "Close",
+    "Tab: next field   ↑↓: model   Enter: save and test   Esc: close",
+    "Connecting…", "FT-891 OK - %.4f MHz, S-meter: %s",
+    "Radio settings saved.", "Select a radio model from the list.",
+    "for a CAT interface powered from DTR/RTS" }
 };
 #define T(i) txt[cfg.lang][i]
 
@@ -333,13 +362,19 @@ static int write_config(const char *path, const ChanDef *cd, int n, char (*scal_
         "# Noise Next settings\n"
         "# CAT port (Linux: /dev/ttyUSB0 or /dev/serial/by-id/..., Windows: e.g. COM3 - the Enhanced port of the FT-891)\n"
         "port=%s\n"
-        "# CAT speed (FT-891 menu 05-06 CAT RATE)\n"
+        "# CAT speed (FT-891 menu 05-06 CAT RATE); with Hamlib 0 = the model's default\n"
         "baud=%d\n"
         "# Language: en or hu\n"
         "lang=%s\n"
-        "# Radio control: native = built-in FT-891 CAT, hamlib = Hamlib ('make HAMLIB=1' build)\n"
+        "# Radio control: native = built-in FT-891 CAT, hamlib = Hamlib rigctld started by the program,\n"
+        "# rigctld = a rigctld that already runs (rig_server=host:port, empty = 127.0.0.1:4532)\n"
         "backend=%s\n"
         "rig_model=%d\n"
+        "rig_name=%s\n"
+        "rig_server=%s\n"
+        "# Hamlib: keep DTR / RTS on (+V), e.g. for an interface powered from the port\n"
+        "dtr_on=%d\n"
+        "rts_on=%d\n"
         "\n"
         "# Receive mode while measuring: USB, LSB, CW, AM\n"
         "mode=%s\n"
@@ -363,8 +398,9 @@ static int write_config(const char *path, const ChanDef *cd, int n, char (*scal_
         "nb=%s\n"
         "\n"
         "# Channels: name,frequency in Hz[,0 = disabled]. Pick a QUIET frequency on each band.\n",
-        cfg.port, cfg.baud, cfg.lang ? "en" : "hu", cfg.backend == BK_HAMLIB ? "hamlib" : "native",
-        cfg.rig_model, cfg.mode, cfg.interval_s, cfg.settle_ms, cfg.samples, cfg.sample_ms,
+        cfg.port, cfg.baud, cfg.lang ? "en" : "hu",
+        cfg.backend == BK_HAMLIB ? "hamlib" : cfg.backend == BK_RIGCTLD ? "rigctld" : "native",
+        cfg.rig_model, cfg.rig_name, cfg.server, cfg.dtr_on, cfg.rts_on, cfg.mode, cfg.interval_s, cfg.settle_ms, cfg.samples, cfg.sample_ms,
         cfg.percentile, cfg.alarm_db, onoff_str(cfg.preamp), onoff_str(cfg.att), agc_str(cfg.agc),
         onoff_str(cfg.nb));
     for (int i = 0; i < n; i++) {
@@ -425,8 +461,12 @@ static void load_config(void)
         if (!strcmp(k, "port")) snprintf(cfg.port, sizeof cfg.port, "%s", v);
         else if (!strcmp(k, "baud")) cfg.baud = atoi(v);
         else if (!strcmp(k, "lang")) cfg.lang = strcmp(v, "hu") != 0;
-        else if (!strcmp(k, "backend")) cfg.backend = !strcasecmp(v, "hamlib") ? BK_HAMLIB : BK_NATIVE;
+        else if (!strcmp(k, "backend")) cfg.backend = !strcasecmp(v, "hamlib") ? BK_HAMLIB : !strcasecmp(v, "rigctld") ? BK_RIGCTLD : BK_NATIVE;
         else if (!strcmp(k, "rig_model")) cfg.rig_model = atoi(v);
+        else if (!strcmp(k, "rig_name")) snprintf(cfg.rig_name, sizeof cfg.rig_name, "%.79s", v);
+        else if (!strcmp(k, "rig_server")) snprintf(cfg.server, sizeof cfg.server, "%.79s", v);
+        else if (!strcmp(k, "dtr_on")) cfg.dtr_on = atoi(v) != 0;
+        else if (!strcmp(k, "rts_on")) cfg.rts_on = atoi(v) != 0;
         else if (!strcmp(k, "mode")) snprintf(cfg.mode, sizeof cfg.mode, "%s", v);
         else if (!strcmp(k, "interval_s")) cfg.interval_s = atoi(v);
         else if (!strcmp(k, "settle_ms")) cfg.settle_ms = atoi(v);
@@ -481,6 +521,7 @@ static void load_config(void)
     if (cfg.percentile < 0) cfg.percentile = 0;
     if (cfg.percentile > 100) cfg.percentile = 100;
     if (cfg.alarm_db < 1) cfg.alarm_db = 1;
+    if (cfg.baud < 0 || (cfg.baud == 0 && cfg.backend == BK_NATIVE)) cfg.baud = 38400;   /* "default" is Hamlib's only */
 }
 
 /* ================================================================== */
@@ -803,63 +844,94 @@ static void nat_restore(void)
 /* Radio: Hamlib                                                       */
 /* ================================================================== */
 
-#ifdef USE_HAMLIB
-static RIG *rig;
-static struct { int ok; freq_t f; rmode_t mode; pbwidth_t width; } hsaved;
-static struct { int have; freq_t f; rmode_t mode; pbwidth_t width; } hbsave[MAXCH];
+/* Hamlib runs as rigctld: the program's own (started with the model, port and
+ * speed of the Radio dialog) or one the user already runs. Same code on Linux
+ * and Windows; the Windows package carries rigctld.exe in its hamlib folder. */
+static struct { int ok; double f; char mode[16]; int width; } hsaved;
+static struct { int have; double f; char mode[16]; int width; } hbsave[MAXCH];
+
+static void rig_take_cfg(void)
+{
+    rig_cfg_mode = cfg.backend == BK_RIGCTLD ? RIGC_EXTERNAL : RIGC_OWN;
+    rig_cfg_model = cfg.rig_model;
+    rig_cfg_baud = cfg.baud;
+    rig_cfg_dtr = cfg.dtr_on;
+    rig_cfg_rts = cfg.rts_on;
+    snprintf(rig_cfg_port, sizeof rig_cfg_port, "%s", cfg.port);
+    snprintf(rig_cfg_server, sizeof rig_cfg_server, "%s", cfg.server);
+    snprintf(rig_cfg_name, sizeof rig_cfg_name, "%s", cfg.rig_name[0] ? cfg.rig_name : "Hamlib");
+    rig_lang = cfg.lang;
+}
 
 static int hl_open(char *err, size_t n)
 {
-    if (rig) return 0;
-    rig_set_debug(RIG_DEBUG_NONE);
-    rig = rig_init(cfg.rig_model);
-    if (!rig) { snprintf(err, n, "%s %d", T(T_HL_MODEL), cfg.rig_model); return -1; }
-    char sp[16];
-    snprintf(sp, sizeof sp, "%d", cfg.baud);
-    rig_set_conf(rig, rig_token_lookup(rig, "rig_pathname"), cfg.port);
-    rig_set_conf(rig, rig_token_lookup(rig, "serial_speed"), sp);
-    int r = rig_open(rig);
-    if (r != RIG_OK) {
-        snprintf(err, n, "%s: %s (%s)", T(T_HL_OPEN), cfg.port, rigerror(r));
-        rig_cleanup(rig);
-        rig = NULL;
-        return -1;
-    }
+    if (rig_busy()) { snprintf(err, n, "%s", T(T_RIG_BUSY)); return -1; }
+    if (rig_enabled) return 0;
+    rig_take_cfg();
+    if (rig_apply() != 0) { snprintf(err, n, "%s", rig_status); return -1; }
     return 0;
+}
+
+static int hl_get_mode(char *mode, size_t mn, int *width)
+{
+    char b[96];
+    if (rig_query("m\n", b, sizeof b) != 0) return -1;
+    char *nl = strchr(b, '\n');
+    if (!nl) return -1;
+    *nl = 0;
+    snprintf(mode, mn, "%.15s", b);
+    *width = atoi(nl + 1);
+    return 0;
+}
+
+static void hl_set_mode(const char *mode, int width)
+{
+    char cmd[48];
+    snprintf(cmd, sizeof cmd, "M %.15s %d\n", mode, width);
+    rig_cmd(cmd);
+}
+
+static void hl_set_freq(double f)
+{
+    char cmd[48];
+    snprintf(cmd, sizeof cmd, "F %.0f\n", f);
+    rig_cmd(cmd);
 }
 
 static int hl_begin(char *err, size_t n)
 {
+    double v;
     memset(&hsaved, 0, sizeof hsaved);
     memset(hbsave, 0, sizeof hbsave);
-    if (!rig_has_get_level(rig, RIG_LEVEL_STRENGTH)) { snprintf(err, n, "%s", T(T_HL_NOSTR)); return -1; }
-    if (rig_get_freq(rig, RIG_VFO_CURR, &hsaved.f) != RIG_OK) { snprintf(err, n, "%s", T(T_NORADIO)); return -1; }
-    rig_get_mode(rig, RIG_VFO_CURR, &hsaved.mode, &hsaved.width);
+    if (rig_get_freq(&hsaved.f) != 0) { snprintf(err, n, "%s", T(T_NORADIO)); return -1; }
+    if (rig_get_level("STRENGTH", &v) == -2) { snprintf(err, n, "%s", T(T_HL_NOSTR)); return -1; }
+    if (hl_get_mode(hsaved.mode, sizeof hsaved.mode, &hsaved.width) != 0) hsaved.mode[0] = 0;
     hsaved.ok = 1;
     return 0;
 }
 
 static int hl_enter(int c)
 {
-    if (rig_set_freq(rig, RIG_VFO_CURR, (freq_t)ch[c].freq) != RIG_OK) return -1;
+    char cmd[48];
+    snprintf(cmd, sizeof cmd, "F %ld\n", ch[c].freq);
+    if (rig_cmd(cmd) == -1) return -1;
     sleep_ms(80);
     if (!hbsave[c].have) {
         hbsave[c].f = ch[c].freq;
-        rig_get_mode(rig, RIG_VFO_CURR, &hbsave[c].mode, &hbsave[c].width);
+        if (hl_get_mode(hbsave[c].mode, sizeof hbsave[c].mode, &hbsave[c].width) != 0) hbsave[c].mode[0] = 0;
         hbsave[c].have = 1;
     }
-    rmode_t m = rig_parse_mode(cfg.mode);
-    if (m != RIG_MODE_NONE) rig_set_mode(rig, RIG_VFO_CURR, m, RIG_PASSBAND_NORMAL);
+    hl_set_mode(cfg.mode, 0);                /* 0: the normal passband of the mode */
     sleep_ms(80);
     return 0;
 }
 
 static int hl_read(int *raw, double *db)
 {
-    value_t v;
-    if (rig_get_level(rig, RIG_VFO_CURR, RIG_LEVEL_STRENGTH, &v) != RIG_OK) return -1;
+    double v;
+    if (rig_get_level("STRENGTH", &v) != 0) return -1;
     *raw = -1;
-    *db = v.i;
+    *db = v;                                 /* Hamlib STRENGTH: dB relative to S9 */
     return 0;
 }
 
@@ -868,88 +940,68 @@ static void hl_restore(void)
     if (!hsaved.ok) return;
     for (int c = 0; c < MAXCH; c++) {
         if (!hbsave[c].have) continue;
-        rig_set_freq(rig, RIG_VFO_CURR, hbsave[c].f);
+        hl_set_freq(hbsave[c].f);
         sleep_ms(80);
-        rig_set_mode(rig, RIG_VFO_CURR, hbsave[c].mode, hbsave[c].width);
+        if (hbsave[c].mode[0]) hl_set_mode(hbsave[c].mode, hbsave[c].width);
         hbsave[c].have = 0;
     }
-    rig_set_freq(rig, RIG_VFO_CURR, hsaved.f);
+    hl_set_freq(hsaved.f);
     sleep_ms(80);
-    rig_set_mode(rig, RIG_VFO_CURR, hsaved.mode, hsaved.width);
+    if (hsaved.mode[0]) hl_set_mode(hsaved.mode, hsaved.width);
     hsaved.ok = 0;
 }
-#endif
 
 /* ---- common interface ---- */
 
-static int using_hamlib(void) { return cfg.backend == BK_HAMLIB && !cfg.demo; }
+static int using_hamlib(void) { return cfg.backend != BK_NATIVE && !cfg.demo; }
 
 static int radio_open(char *err, size_t n)
 {
     if (!using_hamlib()) return nat_open(err, n);
-#ifdef USE_HAMLIB
     return hl_open(err, n);
-#else
-    snprintf(err, n, "%s", T(T_HL_NOTBUILT));
-    return -1;
-#endif
 }
 
 static int radio_begin(char *err, size_t n)
 {
-#ifdef USE_HAMLIB
     if (using_hamlib()) return hl_begin(err, n);
-#endif
     return nat_begin(err, n);
 }
 
 static int radio_enter(int c)
 {
-#ifdef USE_HAMLIB
     if (using_hamlib()) return hl_enter(c);
-#endif
     return nat_enter(c);
 }
 
 static int radio_read(int *raw, double *db)
 {
-#ifdef USE_HAMLIB
     if (using_hamlib()) return hl_read(raw, db);
-#endif
     return nat_read(raw, db);
 }
 
 static void radio_restore(void)
 {
-#ifdef USE_HAMLIB
     if (using_hamlib()) { hl_restore(); return; }
-#endif
     nat_restore();
 }
 
 /* is the radio answering? (after a reconnect: the saved settings stay as they are) */
 static int radio_probe(void)
 {
-#ifdef USE_HAMLIB
-    if (using_hamlib()) { freq_t f; return rig_get_freq(rig, RIG_VFO_CURR, &f) == RIG_OK ? 0 : -1; }
-#endif
+    if (using_hamlib()) { double f; return rig_get_freq(&f); }
     char r[32];
     return cat_get("FA;", r, sizeof r);
 }
 
 static void radio_close(void)
 {
-#ifdef USE_HAMLIB
-    if (rig) { rig_close(rig); rig_cleanup(rig); rig = NULL; }
-#endif
+    if (rig_enabled && !rig_busy()) rig_shutdown();
     ser_close();
 }
 
 static int radio_connected(void)
 {
-#ifdef USE_HAMLIB
-    if (rig) return 1;
-#endif
+    if (using_hamlib()) return rig_enabled;
     return cfg.demo ? !sim_fail : ser_is_open();
 }
 
@@ -2115,8 +2167,9 @@ typedef struct { int x, y, w, h, id; } Region;
 static Region reg[MAXREG];
 static int    nreg;
 
-enum { RG_DIALOG = 1, RG_REFRESH, RG_ADD, RG_DEF, RG_SAVE, RG_CANCEL, RG_MK_OK,
-       RG_FIELD = 1000, RG_PORTROW = 2000, RG_CHEN = 3000, RG_CHDEL = 4000, RG_OPT = 5000 };
+enum { RG_DIALOG = 1, RG_RADIO, RG_ADD, RG_DEF, RG_SAVE, RG_CANCEL, RG_MK_OK,
+       RG_FIELD = 1000, RG_CHEN = 3000, RG_CHDEL = 4000, RG_OPT = 5000,
+       RG_RD = 6000, RG_RD_MODEL = 7000, RG_RD_PORT = 8000 };
 
 static void add_reg(int x, int y, int w, int h, int id)
 {
@@ -2353,34 +2406,547 @@ static void mark_dialog_key(int k)
 
 /* ---- settings dialog ---- */
 
+/* ---- Radio / CAT dialog (taken over from SSTV Next) ----
+ * Built-in FT-891 CAT, Hamlib (the program's own rigctld, any radio of its
+ * model list) or a rigctld that already runs; port list, speed, DTR/RTS kept
+ * high, and "Save and test" that connects right away. */
+
+static int index_of(const int *v, int n, int x)
+{
+    for (int i = 0; i < n; i++) if (v[i] == x) return i;
+    return -1;
+}
+
+#define RD_ROWS 8
+#define RD_ROWH 24
 #define MAXPORTS 32
-static const int   baud_opt[4] = { 4800, 9600, 19200, 38400 };
-static const char *mode_opt[4] = { "USB", "LSB", "CW", "AM" };
-static const int   onoff_val[3] = { 0, 1, -1 };
-static const int   agc_val[4] = { 1, 2, 3, -1 };
-enum { OG_BAUD, OG_MODE, OG_PRE, OG_ATT, OG_AGC, OG_NB, OG_N };
+static const int nat_bauds[4] = { 4800, 9600, 19200, 38400 };
 
 static struct {
     int      open;
-    Field    port, interval, alarm;
+    int      backend, model, baud, dtr, rts;
+    char     model_name[80];
+    Field    filter, port, server;
+    int      focus;                  /* 0 model search, 1 port, 2 server */
+    int     *vis, nvis, scroll, sb_drag;
+    int      port_menu;              /* the port list is open */
+    PlatPort ports[MAXPORTS];
+    int      nports;
+    int      lx, ly, lw, lh;         /* model list (wheel, scroll bar) */
+    char     msg[300];
+    int      state;                  /* 0 hint, 1 ok, 2 error, 3 Hamlib test running */
+} rd;
+
+static int scal_lines_read(const char *path, char (*out)[128], int max)
+{
+    char line[512];
+    int n = 0;
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof line, f)) {
+        char *p = line + strspn(line, " \t");
+        p[strcspn(p, "\r\n")] = 0;
+        if (!strncmp(p, "scal=", 5) && n < max) snprintf(out[n++], sizeof out[0], "%.127s", p);
+    }
+    if (f) fclose(f);
+    return n;
+}
+
+/* one line about the radio for the Settings window; part 0: what, 1: where */
+static void radio_summary(char *s, size_t n, int part)
+{
+    if (part == 0) {
+        if (cfg.backend == BK_NATIVE) snprintf(s, n, "Yaesu FT-891  ·  %s", T(T_BK_NATIVE));
+        else if (cfg.backend == BK_HAMLIB) snprintf(s, n, "%s  ·  Hamlib", cfg.rig_name[0] ? cfg.rig_name : "?");
+        else snprintf(s, n, "rigctld  ·  %s", cfg.server[0] ? cfg.server : "127.0.0.1:4532");
+        return;
+    }
+    if (cfg.backend == BK_RIGCTLD) { snprintf(s, n, "%s", T(T_EXT_NOTE)); return; }
+    char b[16];
+    if (cfg.baud > 0) snprintf(b, sizeof b, "%d", cfg.baud); else snprintf(b, sizeof b, "%s", T(T_BAUD_DEF));
+    snprintf(s, n, "%s %.200s  ·  %s %s%s%s", T(T_PORT), cfg.port, T(T_BAUD), b,
+             cfg.backend == BK_HAMLIB && cfg.dtr_on ? "  ·  DTR +V" : "",
+             cfg.backend == BK_HAMLIB && cfg.rts_on ? "  ·  RTS +V" : "");
+}
+
+static void rd_refilter(void)
+{
+    free(rd.vis);
+    rd.vis = malloc((size_t)(rig_nmodels + 1) * sizeof *rd.vis);
+    rd.nvis = 0;
+    if (!rd.vis) return;
+    char toks[6][48];
+    int nt = 0;
+    const char *s = rd.filter.s;
+    while (*s && nt < 6) {
+        while (*s == ' ') s++;
+        if (!*s) break;
+        int k = 0;
+        while (*s && *s != ' ' && k < 47) { toks[nt][k++] = (char)tolower((unsigned char)*s); s++; }
+        toks[nt][k] = 0;
+        nt++;
+    }
+    for (int i = 0; i < rig_nmodels; i++) {
+        char hay[120];
+        snprintf(hay, sizeof hay, "%d %s", rig_models[i].id, rig_models[i].name);
+        for (char *q = hay; *q; q++) *q = (char)tolower((unsigned char)*q);
+        int ok = 1;
+        for (int t = 0; t < nt && ok; t++) if (!strstr(hay, toks[t])) ok = 0;
+        if (ok) rd.vis[rd.nvis++] = i;
+    }
+    if (rd.scroll > rd.nvis - RD_ROWS) rd.scroll = rd.nvis - RD_ROWS;
+    if (rd.scroll < 0) rd.scroll = 0;
+}
+
+static int rd_vis_index(void)
+{
+    for (int i = 0; i < rd.nvis; i++) if (rig_models[rd.vis[i]].id == rd.model) return i;
+    return -1;
+}
+
+static void rd_select_vis(int i)
+{
+    if (i < 0) i = 0;
+    if (i >= rd.nvis) i = rd.nvis - 1;
+    if (i < 0) return;
+    rd.model = rig_models[rd.vis[i]].id;
+    snprintf(rd.model_name, sizeof rd.model_name, "%s", rig_models[rd.vis[i]].name);
+    if (rd.backend == BK_NATIVE) {           /* a model from the list: through Hamlib */
+        rd.backend = BK_HAMLIB;
+        if (rd.baud != 0 && index_of(rig_bauds, RIG_NBAUDS, rd.baud) < 0) rd.baud = 0;
+    }
+    if (i < rd.scroll) rd.scroll = i;
+    if (i >= rd.scroll + RD_ROWS) rd.scroll = i - RD_ROWS + 1;
+    rd.state = 0;
+}
+
+static void rd_set_backend(int b)
+{
+    rd.backend = b;
+    if (b == BK_NATIVE && index_of(nat_bauds, 4, rd.baud) < 0) rd.baud = 38400;
+    rd.focus = b == BK_RIGCTLD ? 2 : rd.focus == 2 ? 0 : rd.focus;
+    rd.state = 0;
+}
+
+static int rd_thumb(void)
+{
+    int th = rd.lh * RD_ROWS / (rd.nvis > 0 ? rd.nvis : 1);
+    return th < 14 ? 14 : th;
+}
+
+static void rd_sb_set(int y)
+{
+    if (rd.nvis <= RD_ROWS) return;
+    int th = rd_thumb(), span = rd.lh - 4 - th;
+    int pos = y - (rd.ly + 2) - th / 2;
+    if (pos < 0) pos = 0;
+    if (pos > span) pos = span;
+    rd.scroll = span > 0 ? (pos * (rd.nvis - RD_ROWS) + span / 2) / span : 0;
+}
+
+static void open_radio_dialog(void)
+{
+    if (rstate != R_IDLE) { set_status(T(T_NOSET_LOG)); return; }
+    rig_lang = cfg.lang;
+    rig_load_models();
+    memset(&rd.filter, 0, sizeof rd.filter);
+    rd.backend = cfg.backend;
+    rd.model = cfg.rig_model;
+    snprintf(rd.model_name, sizeof rd.model_name, "%s", cfg.rig_name);
+    rd.baud = cfg.baud;
+    rd.dtr = cfg.dtr_on;
+    rd.rts = cfg.rts_on;
+    field_set(&rd.filter, "", 40, FK_TEXT);
+    field_set(&rd.port, cfg.port, 255, FK_TEXT);
+    field_set(&rd.server, cfg.server, 79, FK_TEXT);
+    rd_refilter();
+    int i = rd_vis_index();
+    rd.scroll = i >= 0 ? (i > 3 ? i - 3 : 0) : 0;
+    if (rd.scroll > rd.nvis - RD_ROWS) rd.scroll = rd.nvis - RD_ROWS;
+    if (rd.scroll < 0) rd.scroll = 0;
+    rd.focus = rd.backend == BK_RIGCTLD ? 2 : 0;
+    rd.sb_drag = rd.port_menu = 0;
+    rd.nports = plat_list_ports(rd.ports, MAXPORTS);
+    rd.msg[0] = 0;
+    rd.state = 0;
+    if (rd.backend != BK_RIGCTLD && rig_probe(4532)) {   /* the user's own rigctld: offer it */
+        snprintf(rd.msg, sizeof rd.msg, "%s", cfg.lang ? "A rigctld is running on port 4532: choose \"rigctld (running)\" to use it"
+                                                       : "A 4532-es porton fut egy rigctld: a \"rigctld (futó)\" móddal használhatod");
+    }
+    rd.open = 1;
+    need_redraw = 1;
+}
+
+static void close_radio_dialog(void) { rd.open = 0; rd.port_menu = 0; rd.sb_drag = 0; }
+
+static void rd_error(const char *m, int focus)
+{
+    snprintf(rd.msg, sizeof rd.msg, "%.299s", m);
+    rd.state = 2;
+    if (focus >= 0) rd.focus = focus;
+}
+
+/* writes the radio part to the config (channels and calibration as they are) and tests the link */
+static void radio_apply(void)
+{
+    char port[256];
+    rd.port_menu = 0;
+    if (rig_busy()) { rd_error(T(T_RIG_BUSY), -1); return; }
+    snprintf(port, sizeof port, "%s", rd.port.s);
+    trim(port);
+    if (rd.backend != BK_RIGCTLD && !port[0]) { rd_error(T(T_ERR_PORT), 1); return; }
+    if (rd.backend == BK_HAMLIB && rd.model <= 0) { rd_error(T(T_SEL_MODEL), 0); return; }
+
+    rig_shutdown();                          /* the old link: settings change now */
+    cfg.backend = rd.backend;
+    snprintf(cfg.port, sizeof cfg.port, "%s", port);
+    cfg.baud = rd.baud;
+    if (rd.backend == BK_HAMLIB) {
+        cfg.rig_model = rd.model;
+        snprintf(cfg.rig_name, sizeof cfg.rig_name, "%s", rd.model_name);
+    }
+    snprintf(cfg.server, sizeof cfg.server, "%.79s", rd.server.s);
+    trim(cfg.server);
+    cfg.dtr_on = rd.dtr;
+    cfg.rts_on = rd.rts;
+
+    char path[600];
+    static char scal_lines[MAXCAL * 2][128];
+    config_path(path, sizeof path);
+    int n_scal = scal_lines_read(path, scal_lines, MAXCAL * 2);
+    ChanDef cd[MAXCH];
+    for (int i = 0; i < nch; i++) {
+        snprintf(cd[i].name, sizeof cd[i].name, "%.7s", ch[i].name);
+        cd[i].freq = ch[i].freq;
+        cd[i].enabled = ch[i].enabled;
+    }
+    if (write_config(path, cd, nch, scal_lines, n_scal) != 0) {
+        snprintf(rd.msg, sizeof rd.msg, "%s %.200s", T(T_SAVE_ERR), path);
+        rd.state = 2;
+        return;
+    }
+    set_status(T(T_RIG_SAVED));
+
+    if (using_hamlib()) {                    /* in the background: the window keeps answering */
+        rig_take_cfg();
+        rig_apply_async();
+        snprintf(rd.msg, sizeof rd.msg, "%s", rig_status);
+        rd.state = 3;
+        return;
+    }
+    /* built-in CAT: open, read the frequency and the S-meter, close */
+    char err[600], r[32];
+    if (nat_open(err, sizeof err) != 0) { rd_error(err, -1); return; }
+    if (cat_get("FA;", r, sizeof r) < 0) { ser_close(); rd_error(T(T_NORADIO), -1); return; }
+    double f = atof(r + 2);
+    int raw;
+    double db;
+    char sm[16] = "?";
+    if (nat_read(&raw, &db) == 0) s_text(db, sm, sizeof sm);
+    ser_close();
+    snprintf(rd.msg, sizeof rd.msg, T(T_NAT_OK), f / 1e6, sm);
+    rd.state = 1;
+}
+
+/* the Hamlib test running in the background has finished */
+static void radio_dialog_poll(void)
+{
+    if (!rd.open || rd.state != 3) return;
+    if (rig_busy()) {
+        if (strcmp(rd.msg, rig_status)) { snprintf(rd.msg, sizeof rd.msg, "%s", rig_status); need_redraw = 1; }
+        return;
+    }
+    snprintf(rd.msg, sizeof rd.msg, "%s", rig_status);
+    rd.state = rig_enabled ? 1 : 2;
+    need_redraw = 1;
+}
+
+static void rd_geom(int *dx, int *dy, int *dw, int *dh)
+{
+    *dw = ww - 60 > 760 ? 760 : ww - 60;
+    *dh = wh - 40 > 560 ? 560 : wh - 40;
+    *dx = (ww - *dw) / 2;
+    *dy = (wh - *dh) / 2;
+}
+
+static void draw_radio_dialog(void)
+{
+    char s[400];
+    int dx, dy, dw, dh;
+    rd_geom(&dx, &dy, &dw, &dh);
+    draw_dialog_frame(dx, dy, dw, dh, T(T_RADIO));
+    int lx = dx + 22, lw = dw - 44;
+    int labw = 0;
+    int labs[] = { T_CTRL, T_PORT, T_SERVER, T_KEEPON, T_SELECTED };
+    for (int i = 0; i < 5; i++) if (caps_w(T(labs[i])) > labw) labw = caps_w(T(labs[i]));
+    labw += 16;
+    int y = dy + 62;
+
+    /* control: built-in FT-891 / Hamlib / a running rigctld */
+    fg(C_DIM);
+    draw_caps(lx, y + (30 + font_s_asc) / 2, T(T_CTRL));
+    {
+        int bk[3] = { BK_NATIVE, BK_HAMLIB, BK_RIGCTLD }, tx[3] = { T_BK_NATIVE, T_BK_HAMLIB, T_BK_RIGCTLD };
+        int x = lx + labw;
+        for (int i = 0; i < 3; i++) {
+            int w = text_w(T(tx[i])) + 44, on = rd.backend == bk[i];
+            draw_key(x, y, w, 30, on ? C_KEY_SEL : C_KEY, 1, T(tx[i]), on ? C_ACCENT : -1, 1);
+            add_reg(x, y, w, 30, RG_RD + 10 + i);
+            x += w + 6;
+        }
+        fg(C_DIM);
+        fit_text(FONT_NORMAL, rd.backend == BK_NATIVE ? T(T_NATIVE_NOTE) : rd.backend == BK_HAMLIB ? T(T_OWN_NOTE) : T(T_EXT_NOTE),
+                 dx + dw - 22 - x - 8, s, sizeof s);
+        draw_text(x + 8, y + (30 + font_asc) / 2 - 1, s);
+    }
+    y += 30 + 18;
+
+    /* model search + list */
+    snprintf(s, sizeof s, T(T_MODEL_FMT), rd.nvis, rig_nmodels);
+    fg(C_DIM);
+    draw_caps(lx, y + font_s_asc, s);
+    y += font_s_asc + 8;
+    draw_field(&rd.filter, lx, y, lw, 30, rd.focus == 0);
+    add_reg(lx, y, lw, 30, RG_RD + 1);
+    y += 30 + 6;
+    rd.lx = lx; rd.ly = y; rd.lw = lw; rd.lh = RD_ROWS * RD_ROWH + 4;
+    fg(C_SCOPE);
+    gfx_fill_rect(lx, y, lw, rd.lh);
+    draw_frame(lx, y, lw, rd.lh, C_BEZ_HI);
+    if (rig_nmodels == 0) {
+        fg(C_YELLOW);
+        fit_text(FONT_NORMAL, T(T_NOMODELS), lw - 24, s, sizeof s);
+        draw_text(lx + 12, y + 2 + (RD_ROWH + font_asc) / 2 - 1, s);
+    }
+    int idw = text_w("00000");
+    for (int r = 0; r < RD_ROWS; r++) {
+        int i = rd.scroll + r;
+        if (i >= rd.nvis) break;
+        const RigModel *m = &rig_models[rd.vis[i]];
+        int ry = y + 2 + r * RD_ROWH, on = rd.backend == BK_HAMLIB && m->id == rd.model;
+        if (on) { fg(C_KEY_SEL); gfx_fill_rect(lx + 2, ry, lw - 18, RD_ROWH); fg(C_ACCENT); gfx_fill_rect(lx + 2, ry, 2, RD_ROWH); }
+        char id[16];
+        snprintf(id, sizeof id, "%d", m->id);
+        fg(on ? C_ACCENT : C_DIM);
+        draw_text(lx + 12 + idw - text_w(id), ry + (RD_ROWH + font_asc) / 2 - 1, id);
+        fg(rd.backend == BK_RIGCTLD ? C_DIM : C_FG);
+        fit_text(FONT_NORMAL, m->name, lw - idw - 60, s, sizeof s);
+        draw_text(lx + 24 + idw, ry + (RD_ROWH + font_asc) / 2 - 1, s);
+        add_reg(lx + 2, ry, lw - 18, RD_ROWH, RG_RD_MODEL + r);
+    }
+    if (rd.nvis > RD_ROWS) {                 /* scroll bar: the thumb can be dragged, a click on the track jumps */
+        int th = rd_thumb(), ty = y + 2 + (rd.lh - 4 - th) * rd.scroll / (rd.nvis - RD_ROWS);
+        fg(C_GRID2); gfx_fill_rect(lx + lw - 10, y + 2, 4, rd.lh - 4);
+        fg(rd.sb_drag ? C_ACCENT : C_KEY_HI); gfx_fill_rect(lx + lw - 11, ty, 6, th);
+        add_reg(lx + lw - 16, y, 16, rd.lh, RG_RD + 2);
+    }
+    y += rd.lh + 12;
+
+    /* selected */
+    fg(C_DIM);
+    draw_caps(lx, y + font_b_asc - 1, T(T_SELECTED));
+    fg(C_ACCENT);
+    const char *sel_name = rd.backend == BK_NATIVE ? "Yaesu FT-891" : rd.backend == BK_RIGCTLD ? "rigctld" :
+                           rd.model > 0 ? rd.model_name : "—";
+    fit_text(FONT_BOLD, sel_name, lw - labw, s, sizeof s);
+    draw_bold(lx + labw, y + font_b_asc, s);
+    y += font_b_asc + 18;
+
+    /* port + list + speed, or the server of a running rigctld */
+    int portfy = y;
+    if (rd.backend == BK_RIGCTLD) {
+        fg(C_DIM);
+        draw_caps(lx, y + (30 + font_s_asc) / 2, T(T_SERVER));
+        draw_field(&rd.server, lx + labw, y, 260, 30, rd.focus == 2);
+        add_reg(lx + labw, y, 260, 30, RG_RD + 6);
+        if (!rd.server.s[0] && rd.focus != 2) { fg(C_DIM); draw_text(lx + labw + 6, y + (30 + font_asc) / 2 - 1, "127.0.0.1:4532"); }
+        fg(C_DIM);
+        fit_text(FONT_NORMAL, "host:port", lw - labw - 280, s, sizeof s);
+        draw_text(lx + labw + 276, y + (30 + font_asc) / 2 - 1, s);
+    } else {
+        fg(C_DIM);
+        draw_caps(lx, y + (30 + font_s_asc) / 2, T(T_PORT));
+        int bdw = 120, lsw = text_w(T(T_LIST)) + 30, baudlw = caps_w(T(T_BAUD)) + 12;
+        int pfw = lw - labw - lsw - 6 - 18 - baudlw - bdw;
+        draw_field(&rd.port, lx + labw, y, pfw, 30, rd.focus == 1);
+        add_reg(lx + labw, y, pfw, 30, RG_RD + 3);
+        int x = lx + labw + pfw + 6;
+        draw_key(x, y, lsw, 30, rd.port_menu ? C_KEY_SEL : C_KEY, 1, T(T_LIST), -1, 1);
+        add_reg(x, y, lsw, 30, RG_RD + 4);
+        x += lsw + 18;
+        fg(C_DIM);
+        draw_caps(x, y + (30 + font_s_asc) / 2, T(T_BAUD));
+        if (rd.baud > 0) snprintf(s, sizeof s, "%d", rd.baud); else snprintf(s, sizeof s, "%s", T(T_BAUD_DEF));
+        draw_key(x + baudlw, y, bdw, 30, C_KEY, 1, s, -1, 1);
+        add_reg(x + baudlw, y, bdw, 30, RG_RD + 5);
+    }
+    y += 30 + 10;
+
+    /* lines kept high (Hamlib's own rigctld only) */
+    int hl = rd.backend == BK_HAMLIB;
+    fg(hl ? C_DIM : C_KEY_DIS);
+    draw_caps(lx, y + (30 + font_s_asc) / 2, T(T_KEEPON));
+    draw_key(lx + labw, y, 110, 30, hl && rd.dtr ? C_KEY_SEL : C_KEY, hl, "DTR +V", hl && rd.dtr ? C_ACCENT : -1, 1);
+    add_reg(lx + labw, y, 110, 30, RG_RD + 7);
+    draw_key(lx + labw + 116, y, 110, 30, hl && rd.rts ? C_KEY_SEL : C_KEY, hl, "RTS +V", hl && rd.rts ? C_ACCENT : -1, 1);
+    add_reg(lx + labw + 116, y, 110, 30, RG_RD + 8);
+    fg(C_DIM);
+    fit_text(FONT_NORMAL, T(T_KEEPON_NOTE), lw - labw - 240, s, sizeof s);
+    draw_text(lx + labw + 240, y + (30 + font_asc) / 2 - 1, s);
+
+    /* bottom bar: status, Close, Save and test */
+    int bb = dy + dh - 52;
+    fg(C_BEZ_LO);
+    gfx_line(dx + 1, bb - 10, dx + dw - 2, bb - 10);
+    int sw = text_w(T(T_APPLY)) + 40, cw = text_w(T(T_CLOSE)) + 40;
+    if (cw < 110) cw = 110;
+    int sx = dx + dw - 22 - sw, cxx = sx - 8 - cw;
+    draw_key(cxx, bb, cw, 34, C_KEY, 1, T(T_CLOSE), -1, 1);
+    add_reg(cxx, bb, cw, 34, RG_RD + 21);
+    draw_key(sx, bb, sw, 34, C_KEY_GO, !rig_busy(), T(T_APPLY), -1, 1);
+    add_reg(sx, bb, sw, 34, RG_RD + 20);
+    int col = rd.state == 1 ? C_GREEN : rd.state == 2 ? C_RED : rd.state == 3 ? C_AMBER : C_DIM;
+    const char *m = rd.msg[0] ? rd.msg : T(T_RDLG_KEYS);
+    int tx0 = lx;
+    if (rd.msg[0]) { fg(col); gfx_fill_rect(lx, bb + 17 - 3, 7, 7); tx0 = lx + 16; }
+    fit_text(FONT_NORMAL, m, cxx - tx0 - 16, s, sizeof s);
+    fg(col);
+    draw_text(tx0, bb + (34 + font_asc) / 2 - 1, s);
+
+    /* the serial ports found, over the dialog below the Port field */
+    if (rd.port_menu) {
+        int rowh = 26, n = rd.nports ? rd.nports : 1, mw = lw - labw;
+        if (n > 10) n = 10;
+        int my = portfy + 32, mh = n * rowh + 6;
+        if (my + mh > dy + dh - 8) my = portfy - 2 - mh;
+        fg(C_SHADE);
+        gfx_fill_rect(lx + labw + 5, my + 5, mw, mh);
+        tip_box(lx + labw, my, mw, mh);
+        add_reg(lx + labw, my, mw, mh, RG_RD + 9);
+        if (!rd.nports) { fg(C_DIM); draw_text(lx + labw + 12, my + 3 + (rowh + font_asc) / 2 - 1, T(T_NOPORTS)); }
+        for (int i = 0; i < rd.nports && i < 10; i++) {
+            int ry = my + 3 + i * rowh, on = !strcmp(rd.ports[i].path, rd.port.s);
+            if (on) { fg(C_KEY_SEL); gfx_fill_rect(lx + labw + 3, ry, mw - 6, rowh); }
+            int dvw = text_w(rd.ports[i].dev);
+            fg(C_DIM);
+            draw_text(lx + labw + mw - 14 - dvw, ry + (rowh + font_asc) / 2 - 1, rd.ports[i].dev);
+            fit_text(FONT_NORMAL, rd.ports[i].label, mw - dvw - 44, s, sizeof s);
+            fg(C_FG);
+            draw_text(lx + labw + 12, ry + (rowh + font_asc) / 2 - 1, s);
+            add_reg(lx + labw + 3, ry, mw - 6, rowh, RG_RD_PORT + i);
+        }
+    }
+}
+
+static void radio_click(int x, int y)
+{
+    int r = reg_at(x, y);
+    int id = r >= 0 ? reg[r].id : 0;
+    if (rd.port_menu) {                      /* a port from the list, or a click away closes it */
+        rd.port_menu = 0;
+        if (id >= RG_RD_PORT && id - RG_RD_PORT < rd.nports) { field_set(&rd.port, rd.ports[id - RG_RD_PORT].path, 255, FK_TEXT); rd.state = 0; }
+        if (id == RG_RD + 4 || (id >= RG_RD_PORT) || id == RG_RD + 9) return;
+    }
+    if (r < 0) return;
+    if (id >= RG_RD_MODEL && id < RG_RD_MODEL + RD_ROWS) {
+        if (rd.backend != BK_RIGCTLD) rd_select_vis(rd.scroll + id - RG_RD_MODEL);
+        return;
+    }
+    switch (id) {
+    case RG_RD + 1: rd.focus = 0; field_click(&rd.filter, x, reg[r].x); break;
+    case RG_RD + 2: rd.sb_drag = 1; rd_sb_set(y); break;
+    case RG_RD + 3: if (rd.backend != BK_RIGCTLD) { rd.focus = 1; field_click(&rd.port, x, reg[r].x); } break;
+    case RG_RD + 4:
+        if (rd.backend == BK_RIGCTLD) break;
+        rd.nports = plat_list_ports(rd.ports, MAXPORTS);   /* fresh: a cable may just have been plugged in */
+        rd.port_menu = 1;
+        break;
+    case RG_RD + 5:
+        if (rd.backend == BK_RIGCTLD) break;
+        if (rd.backend == BK_NATIVE) { int k = index_of(nat_bauds, 4, rd.baud); rd.baud = nat_bauds[(k + 1) % 4]; }
+        else { int k = index_of(rig_bauds, RIG_NBAUDS, rd.baud); rd.baud = rig_bauds[(k + 1) % RIG_NBAUDS]; }
+        rd.state = 0;
+        break;
+    case RG_RD + 6: rd.focus = 2; field_click(&rd.server, x, reg[r].x); break;
+    case RG_RD + 7: if (rd.backend == BK_HAMLIB) { rd.dtr = !rd.dtr; rd.state = 0; } break;
+    case RG_RD + 8: if (rd.backend == BK_HAMLIB) { rd.rts = !rd.rts; rd.state = 0; } break;
+    case RG_RD + 10: case RG_RD + 11: case RG_RD + 12:
+        rd_set_backend(id == RG_RD + 10 ? BK_NATIVE : id == RG_RD + 11 ? BK_HAMLIB : BK_RIGCTLD);
+        break;
+    case RG_RD + 20: if (!rig_busy()) radio_apply(); break;
+    case RG_RD + 21: close_radio_dialog(); break;
+    }
+}
+
+static Field *rd_field(void)
+{
+    return rd.focus == 0 ? &rd.filter : rd.focus == 1 ? &rd.port : &rd.server;
+}
+
+static void radio_key(int k)
+{
+    if (k == KEY_ESC) { if (rd.port_menu) rd.port_menu = 0; else close_radio_dialog(); return; }
+    rd.port_menu = 0;
+    if (k == KEY_TAB || k == KEY_BACKTAB) {
+        if (rd.backend == BK_RIGCTLD) rd.focus = rd.focus == 0 ? 2 : 0;
+        else rd.focus = rd.focus == 0 ? 1 : 0;
+        return;
+    }
+    if (k == KEY_ENTER) { if (!rig_busy()) radio_apply(); return; }
+    if ((k == KEY_UP || k == KEY_DOWN || k == KEY_PGUP || k == KEY_PGDN) && rd.backend != BK_RIGCTLD) {
+        int i = rd.backend == BK_HAMLIB ? rd_vis_index() : -1;
+        int d = k == KEY_UP ? -1 : k == KEY_DOWN ? 1 : k == KEY_PGUP ? -RD_ROWS : RD_ROWS;
+        rd_select_vis(i < 0 ? (d > 0 ? 0 : rd.nvis - 1) : i + d);
+        return;
+    }
+    Field *f = rd_field();
+    char old[256];
+    snprintf(old, sizeof old, "%s", f->s);
+    field_key(f, k);
+    if (f == &rd.filter && strcmp(old, f->s)) { rd.scroll = 0; rd_refilter(); }
+}
+
+static void radio_char(unsigned c)
+{
+    rd.port_menu = 0;
+    Field *f = rd_field();
+    field_char(f, c);
+    if (f == &rd.filter) { rd.scroll = 0; rd_refilter(); }
+    else rd.state = 0;
+}
+
+static void radio_wheel(int x, int y, int d)
+{
+    if (x >= rd.lx && x < rd.lx + rd.lw && y >= rd.ly && y < rd.ly + rd.lh) {
+        rd.scroll -= d * 3;
+        if (rd.scroll > rd.nvis - RD_ROWS) rd.scroll = rd.nvis - RD_ROWS;
+        if (rd.scroll < 0) rd.scroll = 0;
+    }
+}
+
+static const char *mode_opt[4] = { "USB", "LSB", "CW", "AM" };
+static const int   onoff_val[3] = { 0, 1, -1 };
+static const int   agc_val[4] = { 1, 2, 3, -1 };
+enum { OG_MODE, OG_PRE, OG_ATT, OG_AGC, OG_NB, OG_N };
+
+static struct {
+    int      open;
+    Field    interval, alarm;
     int      opt[OG_N];              /* selected index per option group, -1 = none */
     int      n, en[MAXCH];
     Field    name[MAXCH], freq[MAXCH];
-    PlatPort ports[MAXPORTS];
-    int      nports, pscroll, cscroll, pvis, cvis;
-    int      focus;                  /* 0 port, 1 cycle, 2 alarm, 3+2i name, 4+2i frequency; -1 none */
-    int      lx, ly, lw, lh, tx, ty, tw, th;   /* port list and channel table (mouse wheel) */
+    int      cscroll, cvis;
+    int      focus;                  /* 0 cycle, 1 alarm, 2+2i name, 3+2i frequency; -1 none */
+    int      tx, ty, tw, th;         /* channel table (mouse wheel) */
     char     err[300];
 } st;
 
-static int nfields(void) { return 3 + 2 * st.n; }
+static int nfields(void) { return 2 + 2 * st.n; }
 
 static Field *sfield(int id)
 {
-    if (id == 0) return &st.port;
-    if (id == 1) return &st.interval;
-    if (id == 2) return &st.alarm;
-    id -= 3;
+    if (id == 0) return &st.interval;
+    if (id == 1) return &st.alarm;
+    id -= 2;
     if (id < 0 || id >= 2 * st.n) return NULL;
     return id % 2 ? &st.freq[id / 2] : &st.name[id / 2];
 }
@@ -2423,23 +2989,15 @@ static void settings_defaults(void)
     st.focus = -1;
 }
 
-static int index_of(const int *v, int n, int x)
-{
-    for (int i = 0; i < n; i++) if (v[i] == x) return i;
-    return -1;
-}
-
 static void open_settings(void)
 {
     char b[32];
     if (rstate != R_IDLE) { set_status(T(T_NOSET_LOG)); return; }
     memset(&st, 0, sizeof st);
-    field_set(&st.port, cfg.port, 255, FK_TEXT);
     snprintf(b, sizeof b, "%d", cfg.interval_s);
     field_set(&st.interval, b, 4, FK_DIGITS);
     snprintf(b, sizeof b, "%d", cfg.alarm_db);
     field_set(&st.alarm, b, 2, FK_DIGITS);
-    st.opt[OG_BAUD] = index_of(baud_opt, 4, cfg.baud);
     st.opt[OG_MODE] = 0;
     for (int i = 0; i < 4; i++) if (!strcasecmp(cfg.mode, mode_opt[i])) st.opt[OG_MODE] = i;
     st.opt[OG_PRE] = index_of(onoff_val, 3, cfg.preamp);
@@ -2448,7 +3006,6 @@ static void open_settings(void)
     st.opt[OG_NB]  = index_of(onoff_val, 3, cfg.nb);
     st.n = nch;
     for (int i = 0; i < nch; i++) set_row(i, ch[i].name, ch[i].freq, ch[i].enabled);
-    st.nports = plat_list_ports(st.ports, MAXPORTS);
     st.focus = -1;
     st.open = 1;
     need_redraw = 1;
@@ -2474,48 +3031,35 @@ static void settings_error(int text, int focus)
     snprintf(st.err, sizeof st.err, "%s", T(text));
     if (focus >= 0) {
         st.focus = focus;
-        int row = (focus - 3) / 2;
-        if (focus >= 3 && (row < st.cscroll || row >= st.cscroll + st.cvis)) st.cscroll = row;
+        int row = (focus - 2) / 2;
+        if (focus >= 2 && (row < st.cscroll || row >= st.cscroll + st.cvis)) st.cscroll = row;
     }
 }
 
 static void settings_save(void)
 {
-    char port[256];
-    snprintf(port, sizeof port, "%s", st.port.s);
-    trim(port);
-    if (!port[0]) { settings_error(T_ERR_PORT, 0); return; }
     int iv = atoi(st.interval.s), al = atoi(st.alarm.s);
-    if (iv < 1 || iv > 3600) { settings_error(T_ERR_NUM, 1); return; }
-    if (al < 1 || al > 60) { settings_error(T_ERR_NUM, 2); return; }
+    if (iv < 1 || iv > 3600) { settings_error(T_ERR_NUM, 0); return; }
+    if (al < 1 || al > 60) { settings_error(T_ERR_NUM, 1); return; }
     if (st.n < 1) { settings_error(T_ERR_NOCH, -1); return; }
     ChanDef cd[MAXCH];
     for (int i = 0; i < st.n; i++) {
         snprintf(cd[i].name, sizeof cd[i].name, "%.7s", st.name[i].s);
         trim(cd[i].name);
-        if (!cd[i].name[0] || strchr(cd[i].name, ',')) { settings_error(T_ERR_NAME, 3 + 2 * i); return; }
+        if (!cd[i].name[0] || strchr(cd[i].name, ',')) { settings_error(T_ERR_NAME, 2 + 2 * i); return; }
         for (int j = 0; j < i; j++)
-            if (!strcmp(cd[j].name, cd[i].name)) { settings_error(T_ERR_NAME, 3 + 2 * i); return; }
+            if (!strcmp(cd[j].name, cd[i].name)) { settings_error(T_ERR_NAME, 2 + 2 * i); return; }
         cd[i].freq = parse_khz(st.freq[i].s);
-        if (cd[i].freq <= 100000 || cd[i].freq > 56000000) { settings_error(T_ERR_FREQ, 4 + 2 * i); return; }
+        if (cd[i].freq <= 100000 || cd[i].freq > 56000000) { settings_error(T_ERR_FREQ, 3 + 2 * i); return; }
         cd[i].enabled = st.en[i];
     }
 
     /* keep the user's S-meter calibration lines */
-    char path[600], line[512];
+    char path[600];
     static char scal_lines[MAXCAL * 2][128];
-    int n_scal = 0;
     config_path(path, sizeof path);
-    FILE *f = fopen(path, "r");
-    while (f && fgets(line, sizeof line, f)) {
-        char *p = line + strspn(line, " \t");
-        p[strcspn(p, "\r\n")] = 0;
-        if (!strncmp(p, "scal=", 5) && n_scal < MAXCAL * 2) snprintf(scal_lines[n_scal++], sizeof scal_lines[0], "%.127s", p);
-    }
-    if (f) fclose(f);
+    int n_scal = scal_lines_read(path, scal_lines, MAXCAL * 2);
 
-    snprintf(cfg.port, sizeof cfg.port, "%s", port);
-    if (st.opt[OG_BAUD] >= 0) cfg.baud = baud_opt[st.opt[OG_BAUD]];
     snprintf(cfg.mode, sizeof cfg.mode, "%s", mode_opt[st.opt[OG_MODE] >= 0 ? st.opt[OG_MODE] : 0]);
     cfg.interval_s = iv;
     cfg.alarm_db = al;
@@ -2569,65 +3113,48 @@ static void draw_settings(void)
     int rx = lx + lwid + 22, rwid = dx + dw - 22 - rx;
     int y = dy + 62;
 
-    /* serial port list */
+    /* radio: summary + the Radio / CAT dialog */
     fg(C_DIM);
-    draw_caps(lx, y + font_asc, T(T_SET_PORT));
+    draw_caps(lx, y + font_asc, T(T_RADIO));
     y += font_asc + 8;
-    int rowh = 24;
-    st.pvis = 5;
-    int bh = st.pvis * rowh + 4;
-    st.lx = lx; st.ly = y; st.lw = lwid; st.lh = bh;
-    fg(C_SCOPE);
-    gfx_fill_rect(lx, y, lwid, bh);
-    fg(C_BEZ_LO);
-    gfx_rect(lx, y, lwid - 1, bh - 1);
-    if (st.pscroll > st.nports - st.pvis) st.pscroll = st.nports - st.pvis;
-    if (st.pscroll < 0) st.pscroll = 0;
-    if (st.nports == 0) { fg(C_DIM); draw_text(lx + 10, y + 2 + (rowh + font_asc) / 2 - 1, T(T_NOPORTS)); }
-    for (int i = st.pscroll; i < st.nports && i < st.pscroll + st.pvis; i++) {
-        int ry = y + 2 + (i - st.pscroll) * rowh;
-        int cur = !strcmp(st.ports[i].path, st.port.s);
-        if (cur) { fg(C_KEY_SEL); gfx_fill_rect(lx + 2, ry, lwid - 4, rowh); }
-        int dvw = text_w(st.ports[i].dev);
+    {
+        int bh = 76;
+        fg(C_SCOPE);
+        gfx_fill_rect(lx, y, lwid, bh);
+        draw_frame(lx, y, lwid, bh, C_BEZ_HI);
+        char sum[400];
+        radio_summary(sum, sizeof sum, 0);
+        fg(C_FG);
+        fit_text(FONT_BOLD, sum, lwid - 24, s, sizeof s);
+        draw_bold(lx + 12, y + 12 + font_b_asc, s);
+        radio_summary(sum, sizeof sum, 1);
+        fit_text(FONT_NORMAL, sum, lwid - 24, s, sizeof s);
         fg(C_DIM);
-        draw_text(lx + lwid - 16 - dvw, ry + (rowh + font_asc) / 2 - 1, st.ports[i].dev);
-        fit_text(FONT_NORMAL, st.ports[i].label, lwid - dvw - 40, s, sizeof s);
-        fg(cur ? C_FG : C_FG);
-        draw_text(lx + 10, ry + (rowh + font_asc) / 2 - 1, s);
-        add_reg(lx + 2, ry, lwid - 4, rowh, RG_PORTROW + i);
+        draw_text(lx + 12, y + 44 + font_asc, s);
+        y += bh + 8;
     }
-    if (st.nports > st.pvis) {                       /* scroll bar */
-        int th = (bh - 4) * st.pvis / st.nports, ty = y + 2 + (bh - 4 - th) * st.pscroll / (st.nports - st.pvis);
-        fg(C_GRID); gfx_fill_rect(lx + lwid - 6, y + 2, 3, bh - 4);
-        fg(C_KEY_HI); gfx_fill_rect(lx + lwid - 6, ty, 3, th);
-    }
-    y += bh + 8;
-    int rbw = text_w(T(T_REFRESH)) + 30;
-    draw_field(&st.port, lx, y, lwid - rbw - 8, 30, st.focus == 0);
-    add_reg(lx, y, lwid - rbw - 8, 30, RG_FIELD + 0);
-    draw_key(lx + lwid - rbw, y, rbw, 30, C_KEY, 1, T(T_REFRESH), -1, 1);
-    add_reg(lx + lwid - rbw, y, rbw, 30, RG_REFRESH);
-    y += 30 + 16;
+    int rbw = text_w(T(T_RADIO_BTN)) + 30;
+    draw_key(lx, y, rbw, 30, C_KEY, 1, T(T_RADIO_BTN), -1, 1);
+    add_reg(lx, y, rbw, 30, RG_RADIO);
+    y += 30 + 22;
 
     /* measuring options */
-    static const char *baud_l[4] = { "4800", "9600", "19200", "38400" };
     const char *oo_l[3] = { T(T_DISABLED), T(T_ENABLED), T(T_KEEP) };
     const char *agc_l[4] = { T(T_FAST), T(T_MID), T(T_SLOW), T(T_KEEP) };
-    int labels[] = { T_BAUD, T_INTERVAL, T_ALARMDB, T_MODE, T_PREAMP, T_ATT, T_AGC, T_NB };
+    int labels[] = { T_INTERVAL, T_ALARMDB, T_MODE, T_PREAMP, T_ATT, T_AGC, T_NB };
     int labw = 0;
-    for (int i = 0; i < 8; i++) if (text_w(T(labels[i])) > labw) labw = text_w(T(labels[i]));
+    for (int i = 0; i < 7; i++) if (text_w(T(labels[i])) > labw) labw = text_w(T(labels[i]));
     labw += 18;
     int rs = 38;
-    option_row(lx, y, labw, lwid, T(T_BAUD), OG_BAUD, baud_l, 4); y += rs;
     fg(C_DIM);
     draw_text(lx, y + (30 + font_asc) / 2 - 1, T(T_INTERVAL));
-    draw_field(&st.interval, lx + labw, y, 90, 30, st.focus == 1);
-    add_reg(lx + labw, y, 90, 30, RG_FIELD + 1);
+    draw_field(&st.interval, lx + labw, y, 90, 30, st.focus == 0);
+    add_reg(lx + labw, y, 90, 30, RG_FIELD + 0);
     y += rs;
     fg(C_DIM);
     draw_text(lx, y + (30 + font_asc) / 2 - 1, T(T_ALARMDB));
-    draw_field(&st.alarm, lx + labw, y, 90, 30, st.focus == 2);
-    add_reg(lx + labw, y, 90, 30, RG_FIELD + 2);
+    draw_field(&st.alarm, lx + labw, y, 90, 30, st.focus == 1);
+    add_reg(lx + labw, y, 90, 30, RG_FIELD + 1);
     y += rs;
     option_row(lx, y, labw, lwid, T(T_MODE), OG_MODE, mode_opt, 4); y += rs;
     option_row(lx, y, labw, lwid, T(T_PREAMP), OG_PRE, oo_l, 3); y += rs;
@@ -2664,10 +3191,10 @@ static void draw_settings(void)
         add_reg(rx, ry, enw, 26, RG_CHEN + i);
         fg(C_CH0 + i % NCHCOL);
         gfx_fill_rect(xn - 4, ry + 4, 2, 18);
-        draw_field(&st.name[i], xn, ry, namew, 26, st.focus == 3 + 2 * i);
-        add_reg(xn, ry, namew, 26, RG_FIELD + 3 + 2 * i);
-        draw_field(&st.freq[i], xf, ry, freqw, 26, st.focus == 4 + 2 * i);
-        add_reg(xf, ry, freqw, 26, RG_FIELD + 4 + 2 * i);
+        draw_field(&st.name[i], xn, ry, namew, 26, st.focus == 2 + 2 * i);
+        add_reg(xn, ry, namew, 26, RG_FIELD + 2 + 2 * i);
+        draw_field(&st.freq[i], xf, ry, freqw, 26, st.focus == 3 + 2 * i);
+        add_reg(xf, ry, freqw, 26, RG_FIELD + 3 + 2 * i);
         draw_key(xd, ry, delw, 26, C_KEY_STOP, 1, "×", -1, 1);
         add_reg(xd, ry, delw, 26, RG_CHDEL + i);
     }
@@ -2697,8 +3224,8 @@ static void draw_settings(void)
 static void settings_focus(int id)
 {
     st.focus = id;
-    if (id >= 3) {
-        int row = (id - 3) / 2;
+    if (id >= 2) {
+        int row = (id - 2) / 2;
         if (row < st.cscroll) st.cscroll = row;
         if (row >= st.cscroll + st.cvis) st.cscroll = row - st.cvis + 1;
     }
@@ -2715,16 +3242,13 @@ static void settings_click(int x, int y)
         if (g < OG_N) st.opt[g] = k;
     } else if (id >= RG_CHDEL) { if (id - RG_CHDEL < st.n) delete_row(id - RG_CHDEL); }
     else if (id >= RG_CHEN) { if (id - RG_CHEN < st.n) st.en[id - RG_CHEN] = !st.en[id - RG_CHEN]; }
-    else if (id >= RG_PORTROW) {
-        int i = id - RG_PORTROW;
-        if (i < st.nports) field_set(&st.port, st.ports[i].path, 255, FK_TEXT);
-    } else if (id >= RG_FIELD) {
+    else if (id >= RG_FIELD) {
         Field *f = sfield(id - RG_FIELD);
         if (f) { settings_focus(id - RG_FIELD); field_click(f, x, reg[r].x); }
     } else switch (id) {
-    case RG_REFRESH: st.nports = plat_list_ports(st.ports, MAXPORTS); st.pscroll = 0; break;
+    case RG_RADIO: open_radio_dialog(); break;
     case RG_ADD:
-        if (st.n < MAXCH) { set_row(st.n, "", 0, 1); st.n++; settings_focus(3 + 2 * (st.n - 1)); }
+        if (st.n < MAXCH) { set_row(st.n, "", 0, 1); st.n++; settings_focus(2 + 2 * (st.n - 1)); }
         break;
     case RG_DEF:    settings_defaults(); break;
     case RG_SAVE:   settings_save(); break;
@@ -2739,9 +3263,9 @@ static void settings_key(int k)
     if (k == KEY_ENTER) { settings_save(); return; }
     if (k == KEY_TAB) { settings_focus(st.focus < 0 ? 0 : (st.focus + 1) % nf); return; }
     if (k == KEY_BACKTAB) { settings_focus(st.focus <= 0 ? nf - 1 : st.focus - 1); return; }
-    if ((k == KEY_UP || k == KEY_DOWN) && st.focus >= 3) {
+    if ((k == KEY_UP || k == KEY_DOWN) && st.focus >= 2) {
         int id = st.focus + (k == KEY_UP ? -2 : 2);
-        if (id >= 3 && id < nf) settings_focus(id);
+        if (id >= 2 && id < nf) settings_focus(id);
         return;
     }
     Field *f = st.focus >= 0 ? sfield(st.focus) : NULL;
@@ -2756,11 +3280,10 @@ static void settings_char(unsigned c)
 
 static void settings_wheel(int x, int y, int d)
 {
-    if (x >= st.lx && x < st.lx + st.lw && y >= st.ly && y < st.ly + st.lh) st.pscroll -= d;
-    else if (x >= st.tx && x < st.tx + st.tw && y >= st.ty && y < st.ty + st.th) st.cscroll -= d;
+    if (x >= st.tx && x < st.tx + st.tw && y >= st.ty && y < st.ty + st.th) st.cscroll -= d;
 }
 
-static int modal_open(void) { return mdlg.open || st.open; }
+static int modal_open(void) { return mdlg.open || st.open || rd.open; }
 
 static void redraw(void)
 {
@@ -2837,6 +3360,7 @@ static void redraw(void)
     }
     if (mdlg.open) draw_mark_dialog();
     if (st.open) draw_settings();
+    if (rd.open) draw_radio_dialog();
     gfx_present();
 }
 
@@ -2910,21 +3434,24 @@ void app_click(int x, int y)
 {
     if (need_layout || need_redraw) { redraw(); need_redraw = 0; }   /* layout and regions up to date */
     if (mdlg.open) mark_dialog_click(x, y);
+    else if (rd.open) radio_click(x, y);
     else if (st.open) settings_click(x, y);
     else click(x, y);
     need_redraw = 1;
 }
 
-void app_release(int x, int y) { (void)x; (void)y; }
+void app_release(int x, int y) { (void)x; (void)y; if (rd.sb_drag) { rd.sb_drag = 0; need_redraw = 1; } }
 
 void app_wheel(int x, int y, int steps)
 {
-    if (st.open) { settings_wheel(x, y, steps); need_redraw = 1; }
+    if (rd.open) { radio_wheel(x, y, steps); need_redraw = 1; }
+    else if (st.open) { settings_wheel(x, y, steps); need_redraw = 1; }
 }
 
 void app_char(unsigned c)
 {
     if (mdlg.open) field_char(&mdlg.f, c);
+    else if (rd.open) radio_char(c);
     else if (st.open) settings_char(c);
     else return;
     need_redraw = 1;
@@ -2932,6 +3459,7 @@ void app_char(unsigned c)
 
 void app_motion(int x, int y)
 {
+    if (rd.open && rd.sb_drag) { rd_sb_set(y); need_redraw = 1; }
     if (modal_open()) x = y = -1;            /* no tooltips under a dialog */
     hover_x = x; hover_y = y; need_redraw = 1;
 }
@@ -2941,6 +3469,7 @@ void app_key(int k)
 {
     need_redraw = 1;
     if (mdlg.open) { mark_dialog_key(k); return; }
+    if (rd.open) { radio_key(k); return; }
     if (st.open) { settings_key(k); return; }
     if (k == KEY_SPACE) { if (rstate == R_IDLE) start_logging(); else stop_logging(0, NULL); }
     else if (k == KEY_ESC) { if (rstate != R_IDLE) stop_logging(0, NULL); else msel = -1; }
@@ -2948,6 +3477,7 @@ void app_key(int k)
     else if (k == 'V') next_view();
     else if (k == 'R') next_range();
     else if (k == 'S') open_settings();
+    else if (k == 'C') open_radio_dialog();
     else if (k == 'E' && rstate == R_IDLE && sel >= 0) { ch[sel].enabled = !ch[sel].enabled; prof_dirty = 1; }
     else if (k == 'D' && cfg.demo) {         /* demo: simulate pulling the CAT cable */
         sim_fail = !sim_fail;
@@ -2961,6 +3491,7 @@ void app_close_request(void) { quit_flag = 1; }
 void app_tick(void)
 {
     step_logging();
+    radio_dialog_poll();
     long s = now_ms() / 1000;               /* countdown refresh */
     if (s != last_second) { last_second = s; need_redraw = 1; }
     if (need_redraw) { redraw(); need_redraw = 0; }
@@ -3023,5 +3554,6 @@ int main(int argc, char **argv)
 
     stop_logging(0, NULL);
     radio_close();
+    rig_shutdown();
     return rc;
 }

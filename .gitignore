@@ -2,3 +2,4 @@ noisenext
 noisenext.exe
 *.o
 dist/
+build/
