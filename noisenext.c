@@ -1156,7 +1156,7 @@ static void demo_prefill(void)
 /* ================================================================== */
 
 static int ww = 1180, wh = 740;
-static int font_asc = 12, font_b_asc = 16;
+static int font_asc = 12, font_b_asc = 16, font_s_asc = 9, font_l_asc = 40;
 static int hover_x = -1, hover_y = -1;
 
 enum { V_TIME, V_HEAT, V_PROF, V_COUNT };
@@ -1169,13 +1169,15 @@ static int range_i = 2;
 enum { C_BG, C_PANEL, C_BEZ_HI, C_BEZ_LO, C_FG, C_DIM, C_SCOPE, C_GRID, C_GRID2,
        C_KEY, C_KEY_HI, C_KEY_LO, C_KEY_SEL, C_KEY_DIS, C_KEY_GO, C_KEY_STOP,
        C_GREEN, C_YELLOW, C_ORANGE, C_RED, C_AMBER, C_BLUE, C_ROWALT, C_SEGOFF,
-       C_LEDOFF, C_OUTAGE, C_BEFORE, C_AFTER, C_SHADE, C_NBASE };
+       C_LEDOFF, C_OUTAGE, C_BEFORE, C_AFTER, C_SHADE, C_ACCENT, C_NBASE };
+/* modern instrument look: graphite panels, near-black trace area, cyan accent.
+ * Amber stays reserved for markers and the baseline, green/yellow/red for levels. */
 static const char *base_colors[C_NBASE] = {
-    "#111316", "#1a1e23", "#3a424b", "#08090b", "#d8dde3", "#7d8792",
-    "#0b120e", "#18261d", "#22382a",
-    "#2a3036", "#434c55", "#0e1013", "#3a4552", "#1d2125", "#1f4a2c", "#5a2224",
-    "#3fdc6a", "#ffd23f", "#ff9a2e", "#ff4a3d", "#ffb000", "#4aa3ff", "#1f242a", "#1d2227",
-    "#2a2f34", "#2a1416", "#10233a", "#33270c", "#0c0e10" };
+    "#0b0d10", "#13161b", "#252a32", "#07080a", "#e7eaef", "#7d8693",   /* bg panel border shadow fg dim */
+    "#06080a", "#131a20", "#202c36",                                     /* trace area, grid, major grid */
+    "#1a1e25", "#2b313a", "#0b0d10", "#11303d", "#14171c", "#1b6b47", "#7a2b30",
+    "#38d996", "#ffd23f", "#ff9a2e", "#ff5a4f", "#ffb020", "#3fb6ff", "#171b21", "#1a1f26",
+    "#2a3038", "#2a1215", "#0d2133", "#2e230b", "#050607", "#2ec5e8" };
 #define NCHCOL 16
 static const char *ch_colors[NCHCOL] = {
     "#ff6b6b", "#ffa94d", "#ffd43b", "#69db7c", "#38d9a9", "#4dabf7", "#748ffc", "#b197fc",
@@ -1242,153 +1244,137 @@ enum { B_START = 100, B_STOP, B_VIEW, B_RANGE, B_MARK, B_LANG, B_SETUP };
 
 static int sb_x, sb_y, cx0, cy0, cx1, cy1, rx0, ry0, rx1, ry1, px0, px1, py0, py1;
 
+/* small upper-case label (section titles, readout captions) */
+static void caps(const char *in, char *out, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)in;
+    size_t k = 0;
+    while (*p && k + 3 < n) {
+        if (*p < 0x80) { out[k++] = (char)((*p >= 'a' && *p <= 'z') ? *p - 32 : *p); p++; continue; }
+        if ((*p & 0xE0) == 0xC0 && p[1]) {
+            unsigned c = ((p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu);
+            if ((c >= 0xE0 && c <= 0xFE && c != 0xF7) || c == 0x151 || c == 0x171) c -= (c >= 0x100) ? 1 : 0x20;
+            out[k++] = (char)(0xC0 | (c >> 6));
+            out[k++] = (char)(0x80 | (c & 0x3F));
+            p += 2;
+            continue;
+        }
+        out[k++] = (char)*p++;
+    }
+    out[k] = 0;
+}
+
+static void draw_caps(int x, int y, const char *s)
+{
+    char b[300];
+    caps(s, b, sizeof b);
+    gfx_text(FONT_SMALL, x, y, b);
+}
+
+static int caps_w(const char *s)
+{
+    char b[300];
+    caps(s, b, sizeof b);
+    return gfx_text_w(FONT_SMALL, b);
+}
+
+static void draw_frame(int x, int y, int w, int h, int color)
+{
+    fg(color);
+    gfx_fill_rect(x, y, w, 1);
+    gfx_fill_rect(x, y + h - 1, w, 1);
+    gfx_fill_rect(x, y, 1, h);
+    gfx_fill_rect(x + w - 1, y, 1, h);
+}
+
 static void draw_panel(int x0, int y0, int x1, int y1, const char *title)
 {
     fg(C_PANEL);
     gfx_fill_rect(x0, y0, x1 - x0, y1 - y0);
-    lw(1);
-    fg(C_BEZ_LO);
-    gfx_line(x0, y0, x1 - 1, y0);
-    gfx_line(x0, y0, x0, y1 - 1);
-    fg(C_BEZ_HI);
-    gfx_line(x0, y1 - 1, x1 - 1, y1 - 1);
-    gfx_line(x1 - 1, y0, x1 - 1, y1 - 1);
-    if (title && *title) { fg(C_DIM); draw_text(x0 + 12, y0 + font_asc + 8, title); }
+    draw_frame(x0, y0, x1 - x0, y1 - y0, C_BEZ_HI);
+    if (title && *title) { fg(C_DIM); draw_caps(x0 + 14, y0 + font_s_asc + 12, title); }
 }
 
+/* title of the graph panel: caption + value chip (range) */
+static void view_title(const char *title, const char *range)
+{
+    fg(C_ACCENT);
+    gfx_fill_rect(cx0 + 14, cy0 + 14, 3, font_s_asc + 4);
+    fg(C_FG);
+    draw_caps(cx0 + 24, cy0 + 16 + font_s_asc, title);
+    int x = cx0 + 24 + caps_w(title) + 14, w = bold_w(range) + 16;
+    draw_frame(x, cy0 + 10, w, font_b_asc + 10, C_BEZ_HI);
+    fg(C_ACCENT);
+    draw_bold(x + 8, cy0 + 14 + font_b_asc - 1, range);
+}
+
+/* tooltip / info box background */
+static void tip_box(int x, int y, int w, int h)
+{
+    fg(C_PANEL);
+    gfx_fill_rect(x, y, w, h);
+    draw_frame(x, y, w, h, C_KEY_HI);
+}
+
+/* flat key: 1 px outline, filled face; led = colour of a small square light or -1 */
 static void draw_key(int x, int y, int w, int h, int face, int enabled, const char *lbl, int led, int center)
 {
+    int sel = face == C_KEY_SEL;
     fg(enabled ? face : C_KEY_DIS);
     gfx_fill_rect(x, y, w, h);
-    lw(1);
-    fg(enabled ? C_KEY_HI : C_KEY_DIS);
-    gfx_line(x, y, x + w - 1, y);
-    gfx_line(x, y, x, y + h - 1);
-    fg(C_KEY_LO);
-    gfx_line(x, y + h - 1, x + w - 1, y + h - 1);
-    gfx_line(x + w - 1, y, x + w - 1, y + h - 1);
-    gfx_line(x + 1, y + h, x + w, y + h);
+    draw_frame(x, y, w, h, !enabled ? C_KEY_DIS : sel ? C_ACCENT : face == C_KEY ? C_KEY_HI : face);
     int tx = center ? x + (w - text_w(lbl)) / 2 : x + 12;
     if (led >= 0) {
         fg(led);
-        gfx_fill_rect(x + 9, y + h / 2 - 2, 9, 5);
-        if (center) tx += 8; else tx = x + 26;
+        gfx_fill_rect(center && *lbl ? x + 10 : center ? x + (w - 7) / 2 : x + 10, y + h / 2 - 3, 7, 7);
+        if (center && *lbl) tx += 8; else if (!center) tx = x + 25;
     }
     fg(enabled ? C_FG : C_DIM);
     draw_text(tx, y + (h + font_asc) / 2 - 1, lbl);
 }
 
-static int draw_indicator(int x, int y, const char *lbl, int on, int color)
+/* status chip in the top bar: outlined, light + small caps label; returns its width */
+static int chip_w(const char *lbl) { return caps_w(lbl) + 30; }
+
+static void draw_indicator(int x, int y, const char *lbl, int on, int color)
 {
+    int w = chip_w(lbl), h = 22;
+    draw_frame(x, y, w, h, on ? color : C_BEZ_HI);
     fg(on ? color : C_LEDOFF);
-    gfx_fill_ellipse(x, y - 9, 10, 10);
+    gfx_fill_rect(x + 9, y + h / 2 - 3, 7, 7);
     fg(on ? C_FG : C_DIM);
-    draw_text(x + 15, y, lbl);
-    return 15 + text_w(lbl) + 18;
+    draw_caps(x + 21, y + (h + font_s_asc) / 2, lbl);
 }
 
-/* ---- 7 segment ---- */
-static void seg_digit(int x, int y, int w, int h, int bits, int color)
+/* horizontal bar-graph S-meter, S0 .. S9+40 in 2 dB segments */
+static void draw_bar_meter(int x, int y, int w, double db, int has, double base, int has_base)
 {
-    int t = w / 5; if (t < 3) t = 3;
-    int hh = h / 2;
-    struct { int x, y, w, h; } sg[7] = {
-        { x + t, y, w - 2 * t, t }, { x + w - t, y + t, t, hh - t - 1 }, { x + w - t, y + hh + 1, t, hh - t - 1 },
-        { x + t, y + h - t, w - 2 * t, t }, { x, y + hh + 1, t, hh - t - 1 }, { x, y + t, t, hh - t - 1 },
-        { x + t, y + hh - t / 2, w - 2 * t, t } };
-    for (int i = 0; i < 7; i++) {
-        fg((bits >> (6 - i)) & 1 ? color : C_SEGOFF);
-        gfx_fill_rect(sg[i].x + 1, sg[i].y + 1, sg[i].w - 2 > 0 ? sg[i].w - 2 : 1, sg[i].h - 2 > 0 ? sg[i].h - 2 : 1);
-    }
-}
-
-static int seg_bits(char c)
-{
-    static const int dig[10] = { 0x7E, 0x30, 0x6D, 0x79, 0x33, 0x5B, 0x5F, 0x70, 0x7F, 0x7B };
-    if (c >= '0' && c <= '9') return dig[c - '0'];
-    if (c == '-') return 0x01;
-    return 0;
-}
-
-static int seg_width(const char *s, int w)
-{
-    int x = 0;
-    for (; *s; s++) x += (*s == '.') ? w / 5 + w / 4 : w + w / 4;
-    return x - w / 4;
-}
-
-static void seg_string(int x, int y, int w, int h, const char *s, int color)
-{
-    for (; *s; s++) {
-        if (*s == '.') { fg(color); gfx_fill_rect(x, y + h - w / 5, w / 5, w / 5); x += w / 5 + w / 4; }
-        else { seg_digit(x, y, w, h, seg_bits(*s), color); x += w + w / 4; }
-    }
-}
-
-/* ---- analogue S-meter: S0 .. S9+40 ---- */
-static double meter_frac(double db)
-{
-    double f = (db - (-54.0)) / (40.0 - (-54.0));
-    return f < 0 ? 0 : f > 1 ? 1 : f;
-}
-
-static void meter_point(int cx, int cy, int r, double frac, int *x, int *y)
-{
-    double a = (150.0 - frac * 120.0) * M_PI / 180.0;
-    *x = cx + (int)lround(r * cos(a));
-    *y = cy - (int)lround(r * sin(a));
-}
-
-static void draw_meter(int cx, int cy, int r, double db, int has, double base, int has_base)
-{
-    static const double lim[] = { -54, -30, -12, 0, 40 };
-    static const int lc[] = { C_GREEN, C_YELLOW, C_ORANGE, C_RED };
-    gfx_lw(6);
-    for (int i = 0; i < 4; i++) {
-        double a0 = 150.0 - meter_frac(lim[i]) * 120.0, a1 = 150.0 - meter_frac(lim[i + 1]) * 120.0;
-        fg(lc[i]);
-        gfx_arc(cx - r, cy - r, 2 * r, 2 * r, (int)(a1 * 64), (int)((a0 - a1) * 64));
+    const double lo = -54, hi = 40;
+    const int nseg = 47, gap = 2, h = 16;
+    double sw = (w - (nseg - 1) * gap) / (double)nseg;
+    for (int i = 0; i < nseg; i++) {
+        double d0 = lo + i * 2.0;
+        int col = d0 < -30 ? C_GREEN : d0 < -12 ? C_YELLOW : d0 < 0 ? C_ORANGE : C_RED;
+        int sx = x + (int)(i * (sw + gap)), ex = x + (int)(i * (sw + gap) + sw);
+        fg(has && d0 < db ? col : C_SEGOFF);
+        gfx_fill_rect(sx, y, ex - sx, h);
     }
     static const double tk[] = { -48, -36, -24, -12, 0, 20, 40 };
     static const char *tl[] = { "1", "3", "5", "7", "9", "+20", "+40" };
-    lw(1);
-    for (int s = 0; s <= 9; s++) {
-        int x0, y0, x1, y1;
-        meter_point(cx, cy, r - 7, meter_frac(-54 + 6 * s), &x0, &y0);
-        meter_point(cx, cy, r - 3, meter_frac(-54 + 6 * s), &x1, &y1);
-        fg(C_DIM);
-        gfx_line(x0, y0, x1, y1);
-    }
-    lw(2);
     for (int i = 0; i < 7; i++) {
-        int x0, y0, x1, y1, lx, ly;
-        double f = meter_frac(tk[i]);
-        meter_point(cx, cy, r - 12, f, &x0, &y0);
-        meter_point(cx, cy, r - 3, f, &x1, &y1);
-        fg(C_FG);
-        gfx_line(x0, y0, x1, y1);
-        meter_point(cx, cy, r - 26, f, &lx, &ly);
+        int tx = x + (int)((tk[i] - lo) / (hi - lo) * w);
+        if (tx > x + w - 1) tx = x + w - 1;
         fg(C_DIM);
-        draw_text(lx - text_w(tl[i]) / 2, ly + font_asc / 2, tl[i]);
+        gfx_fill_rect(tx, y + h + 3, 1, 4);
+        int lw_ = gfx_text_w(FONT_SMALL, tl[i]), lx = tx - lw_ / 2;
+        if (lx + lw_ > x + w) lx = x + w - lw_;
+        gfx_text(FONT_SMALL, lx, y + h + 9 + font_s_asc, tl[i]);
     }
-    if (has_base) {                     /* baseline: small amber mark on the scale */
-        int x0, y0, x1, y1;
-        meter_point(cx, cy, r + 3, meter_frac(base), &x0, &y0);
-        meter_point(cx, cy, r + 11, meter_frac(base), &x1, &y1);
-        gfx_lw(3);
+    if (has_base) {                                     /* baseline: amber mark through the bar */
+        int bx = x + (int)((base - lo) / (hi - lo) * w);
         fg(C_AMBER);
-        gfx_line(x0, y0, x1, y1);
+        gfx_fill_rect(bx - 1, y - 5, 3, h + 10);
     }
-    if (has) {
-        int nx, ny;
-        meter_point(cx, cy, r - 6, meter_frac(db), &nx, &ny);
-        gfx_lw_round(2);
-        fg(C_FG);
-        gfx_line(cx, cy, nx, ny);
-    }
-    fg(C_KEY_HI);
-    gfx_fill_ellipse(cx - 6, cy - 6, 12, 12);
-    lw(1);
 }
 
 /* ---- layout ---- */
@@ -1480,21 +1466,28 @@ static void draw_button(Button *b)
 {
     char buf[80];
     int face = C_KEY, led = -1, center = 1, en = btn_enabled(b->id);
-    if (b->id < 100) {
+    if (b->id < 100) {                                  /* channel row */
         Channel *c = &ch[b->id];
+        int is_sel = b->id == sel, on = c->enabled || is_sel;
         led = c->enabled ? status_led(c) : C_LEDOFF;
         if (rstate != R_IDLE && b->id == cur_ch) led = C_AMBER;
-        if (b->id == sel) face = C_KEY_SEL;
-        center = 0;
-        en = 1;
-        draw_key(b->x, b->y, b->w, b->h, face, c->enabled || b->id == sel, btn_label(b->id, buf, sizeof buf), led, center);
-        fg(C_CH0 + b->id % NCHCOL);                     /* graph colour swatch */
-        gfx_fill_rect(b->x + b->w - 10, b->y + 6, 4, b->h - 12);
+        fg(is_sel ? C_KEY_SEL : C_KEY);
+        gfx_fill_rect(b->x, b->y, b->w, b->h);
+        draw_frame(b->x, b->y, b->w, b->h, is_sel ? C_ACCENT : C_KEY_HI);
+        fg(C_CH0 + b->id % NCHCOL);                     /* graph colour */
+        gfx_fill_rect(b->x + 1, b->y + 1, 3, b->h - 2);
+        fg(led);
+        gfx_fill_rect(b->x + 11, b->y + b->h / 2 - 3, 7, 7);
+        int ty = b->y + (b->h + font_asc) / 2 - 1;
+        fg(on ? C_FG : C_DIM);
+        if (is_sel) draw_bold(b->x + 25, ty, c->name); else draw_text(b->x + 25, ty, c->name);
+        snprintf(buf, sizeof buf, "%.3f", c->freq / 1e6);
+        fg(on ? (is_sel ? C_FG : C_DIM) : C_KEY_HI);
+        draw_text(b->x + b->w - 10 - text_w(buf), ty, buf);
         return;
     }
     if (b->id == B_START) face = C_KEY_GO;
     if (b->id == B_STOP) face = C_KEY_STOP;
-    if (b->id == B_MARK) face = C_KEY;
     draw_key(b->x, b->y, b->w, b->h, face, en, btn_label(b->id, buf, sizeof buf), led, center);
 }
 
@@ -1684,8 +1677,7 @@ static void draw_cmp_box(int mi)
     bw += 4;
     int lh = font_asc + 8, bh = font_b_asc + 10 + 3 * lh + 6;
     int bx = px0 + 8, by = py1 - bh - 8;
-    fg(C_PANEL);
-    gfx_fill_rect(bx, by, bw + 20, bh);
+    tip_box(bx, by, bw + 20, bh);
     fg(m->automatic == MK_MANUAL ? C_AMBER : m->automatic == MK_RESTORED ? C_GREEN : C_RED);
     gfx_fill_rect(bx, by, 3, bh);
     fg(C_FG);
@@ -1706,14 +1698,11 @@ static void draw_timeline(void)
     time_t t0 = now - range;
 
     draw_panel(cx0, cy0, cx1, cy1, NULL);
-    fg(C_FG);
-    snprintf(s, sizeof s, "%s   ·   %s", T(T_TIME_TITLE), range_lbl[range_i]);
-    draw_bold(cx0 + 14, cy0 + font_b_asc + 8, s);
+    view_title(T(T_TIME_TITLE), range_lbl[range_i]);
 
     fg(C_SCOPE);
     gfx_fill_rect(px0, py0, px1 - px0, py1 - py0);
-    fg(C_BEZ_LO);
-    gfx_rect(px0 - 1, py0 - 1, px1 - px0 + 1, py1 - py0 + 1);
+    draw_frame(px0 - 1, py0 - 1, px1 - px0 + 2, py1 - py0 + 2, C_GRID2);
 
     /* connection outages */
     time_t lost[MAXMARK];
@@ -1816,8 +1805,7 @@ static void draw_timeline(void)
             snprintf(s, sizeof s, "%s   %s m   %s  (%.1f dB, %.0f dBm)", tm_s, k->name, st, k->v[best], S9_DBM + k->v[best]);
             int tw = text_w(s), tx = hover_x + 10;
             if (tx + tw > px1 - 6) tx = hover_x - 10 - tw;
-            fg(C_PANEL);
-            gfx_fill_rect(tx - 6, py0 + 22, tw + 12, font_asc + 10);
+            tip_box(tx - 6, py0 + 22, tw + 12, font_asc + 10);
             fg(C_FG);
             draw_text(tx, py0 + 26 + font_asc, s);
         }
@@ -1854,9 +1842,7 @@ static void draw_heatmap(void)
     int rows[MAXCH], nr = view_rows(rows);
 
     draw_panel(cx0, cy0, cx1, cy1, NULL);
-    fg(C_FG);
-    snprintf(s, sizeof s, "%s   ·   %s", T(T_HEAT_TITLE), range_lbl[range_i]);
-    draw_bold(cx0 + 14, cy0 + font_b_asc + 8, s);
+    view_title(T(T_HEAT_TITLE), range_lbl[range_i]);
     if (nr == 0) return;
 
     fg(C_SCOPE);
@@ -1890,11 +1876,11 @@ static void draw_heatmap(void)
         fg(rows[r] == sel ? C_FG : C_DIM);
         snprintf(s, sizeof s, "%s m", k->name);
         draw_text(px0 - 10 - text_w(s), (y0 + y1) / 2 + font_asc / 2 - 1, s);
-        if (rows[r] == sel) { fg(C_AMBER); gfx_fill_rect(px0 - 6, y0 + 2, 3, y1 - y0 - 3); }
+        if (rows[r] == sel) { fg(C_ACCENT); gfx_fill_rect(px0 - 6, y0 + 2, 3, y1 - y0 - 3); }
     }
     draw_markers(t0, range);
 
-    draw_legend(cy1 - 16);
+    draw_legend(cy1 - 12);
 
     /* hover */
     if (hover_x >= px0 && hover_x < px0 + nb * cellw && hover_y >= py0 && hover_y < py1) {
@@ -1913,8 +1899,7 @@ static void draw_heatmap(void)
             else snprintf(s, sizeof s, "%s   %s m   %s", tm_s, k->name, T(T_NODATA));
             int tw = text_w(s), tx = hover_x + 12;
             if (tx + tw > px1 - 6) tx = hover_x - 12 - tw;
-            fg(C_PANEL);
-            gfx_fill_rect(tx - 6, hover_y - font_asc - 14, tw + 12, font_asc + 10);
+            tip_box(tx - 6, hover_y - font_asc - 14, tw + 12, font_asc + 10);
             fg(C_FG);
             draw_text(tx, hover_y - 10, s);
         }
@@ -1974,9 +1959,8 @@ static void draw_profile(void)
     int rows[MAXCH], nr = view_rows(rows);
 
     draw_panel(cx0, cy0, cx1, cy1, NULL);
-    fg(C_FG);
-    snprintf(s, sizeof s, "%s   ·   %d d", T(T_PROF_TITLE), prof_days);
-    draw_bold(cx0 + 14, cy0 + font_b_asc + 8, s);
+    snprintf(s, sizeof s, "%d d", prof_days);
+    view_title(T(T_PROF_TITLE), s);
     if (nr == 0) return;
     if (prof_dirty || now_ms() - prof_at > 60000) compute_profile();
 
@@ -1990,7 +1974,7 @@ static void draw_profile(void)
     int every = cw < text_w("00") + 8 ? 2 : 1;
     for (int h = 0; h < 24; h++) {
         int x0 = px0 + (int)(h * cw), x1 = px0 + (int)((h + 1) * cw);
-        if (h == cur_h) { fg(C_AMBER); gfx_fill_rect(x0 + 1, py0 - 5, x1 - x0 - 1, 3); }
+        if (h == cur_h) { fg(C_ACCENT); gfx_fill_rect(x0 + 1, py0 - 5, x1 - x0 - 1, 3); }
         if (h % every) continue;
         snprintf(s, sizeof s, "%02d", h);
         fg(h == cur_h ? C_FG : C_DIM);
@@ -2008,11 +1992,11 @@ static void draw_profile(void)
         fg(c == sel ? C_FG : C_DIM);
         snprintf(s, sizeof s, "%s m", ch[c].name);
         draw_text(px0 - 10 - text_w(s), (y0 + y1) / 2 + font_asc / 2 - 1, s);
-        if (c == sel) { fg(C_AMBER); gfx_fill_rect(px0 - 6, y0 + 2, 3, y1 - y0 - 3); }
+        if (c == sel) { fg(C_ACCENT); gfx_fill_rect(px0 - 6, y0 + 2, 3, y1 - y0 - 3); }
     }
     fg(C_GRID2);                                   /* 6-hour guides between the cells */
     for (int h = 6; h < 24; h += 6) { int x = px0 + (int)(h * cw); gfx_line(x, py0, x, py1 - 1); }
-    draw_legend(cy1 - 13);
+    draw_legend(cy1 - 12);
 
     if (hover_x >= px0 && hover_x < px1 && hover_y >= py0 && hover_y < py1) {
         int r = (int)((hover_y - py0) / rh), h = (int)((hover_x - px0) / cw);
@@ -2026,8 +2010,7 @@ static void draw_profile(void)
             } else snprintf(s, sizeof s, "%s m   %02d:00–%02d:00   %s", ch[c].name, h, (h + 1) % 24, T(T_NODATA));
             int tw = text_w(s), tx = hover_x + 12;
             if (tx + tw > px1 - 6) tx = hover_x - 12 - tw;
-            fg(C_PANEL);
-            gfx_fill_rect(tx - 6, hover_y - font_asc - 14, tw + 12, font_asc + 10);
+            tip_box(tx - 6, hover_y - font_asc - 14, tw + 12, font_asc + 10);
             fg(C_FG);
             draw_text(tx, hover_y - 10, s);
         }
@@ -2036,46 +2019,65 @@ static void draw_profile(void)
 
 static void draw_right(void)
 {
-    char s[120], st[16];
+    char s[120], st[16], v[80];
     draw_panel(rx0, ry0, rx1, ry1, NULL);
     int w = rx1 - rx0;
     if (sel < 0 || sel >= nch) return;
     Channel *k = &ch[sel];
 
+    /* header: channel and frequency */
+    fg(C_CH0 + sel % NCHCOL);
+    gfx_fill_rect(rx0 + 14, ry0 + 14, 3, font_b_asc + 2);
+    fg(C_FG);
+    snprintf(s, sizeof s, "%s m", k->name);
+    draw_bold(rx0 + 24, ry0 + 14 + font_b_asc, s);
+    snprintf(s, sizeof s, "%.3f MHz", k->freq / 1e6);
     fg(C_DIM);
-    snprintf(s, sizeof s, "%s m  ·  %.3f MHz", k->name, k->freq / 1e6);
-    draw_text(rx0 + 14, ry0 + font_asc + 10, s);
-    if (k->alarm) { fg(C_RED); draw_bold(rx1 - 14 - bold_w(T(T_ALARM)), ry0 + font_asc + 10, T(T_ALARM)); }
-
-    /* 7 segment dBm readout */
-    int dx0 = rx0 + 14, dy0 = ry0 + 34, dw = w - 28, dh = 92;
-    fg(C_SCOPE);
-    gfx_fill_rect(dx0, dy0, dw, dh);
-    fg(C_BEZ_LO);
-    gfx_rect(dx0, dy0, dw - 1, dh - 1);
-    int col = k->has_last ? status_led(k) : C_SEGOFF;
-    if (k->has_last) snprintf(s, sizeof s, "%.0f", S9_DBM + k->last); else snprintf(s, sizeof s, "---");
-    int sw = 30, sh = 56;
-    seg_string(dx0 + (dw - seg_width(s, sw)) / 2 - 10, dy0 + 14, sw, sh, s, col);
-    fg(C_DIM);
-    draw_text(dx0 + dw - 10 - text_w("dBm"), dy0 + dh - 8, "dBm");
-    if (k->has_last) {
-        s_text(k->last, st, sizeof st);
-        fg(C_FG);
-        draw_bold(rx0 + (w - bold_w(st)) / 2, dy0 + dh + font_b_asc + 10, st);
+    draw_text(rx0 + 24 + bold_w(k->name) + bold_w(" m") + 10, ry0 + 14 + font_b_asc, s);
+    if (k->alarm) {
+        int aw = caps_w(T(T_ALARM)) + 16;
+        fg(C_RED);
+        gfx_fill_rect(rx1 - 14 - aw, ry0 + 12, aw, font_b_asc + 6);
+        fg(C_BG);
+        draw_caps(rx1 - 14 - aw + 8, ry0 + 12 + (font_b_asc + 6 + font_s_asc) / 2, T(T_ALARM));
     }
 
-    int mr = (w - 60) / 2; if (mr > 105) mr = 105;
-    int mcx = rx0 + w / 2, mcy = dy0 + dh + 50 + mr;
-    draw_meter(mcx, mcy, mr, k->last, k->has_last, k->base, k->has_base);
+    /* numeric readout */
+    int dx0 = rx0 + 14, dy0 = ry0 + 46, dw = w - 28, dh = font_l_asc + 50;
+    fg(C_SCOPE);
+    gfx_fill_rect(dx0, dy0, dw, dh);
+    draw_frame(dx0, dy0, dw, dh, C_BEZ_HI);
+    fg(C_DIM);
+    draw_caps(dx0 + 10, dy0 + 10 + font_s_asc, T(T_NOW));
+    int col = k->has_last ? status_led(k) : C_DIM;
+    fg(col);
+    gfx_fill_rect(dx0 + 1, dy0 + 1, 3, dh - 2);
+    if (k->has_last) snprintf(s, sizeof s, "%.0f", S9_DBM + k->last); else snprintf(s, sizeof s, "---");
+    for (char *c = s; *c; c++) if (*c == '-') { memmove(c + 3, c + 1, strlen(c)); memcpy(c, "\xe2\x88\x92", 3); break; }
+    int uw = bold_w("dBm"), vy = dy0 + dh - 12;
+    fg(k->has_last ? C_FG : C_DIM);
+    gfx_text(FONT_LARGE, dx0 + dw - 16 - uw - 8 - gfx_text_w(FONT_LARGE, s), vy, s);
+    fg(C_DIM);
+    draw_bold(dx0 + dw - 16 - uw, vy, "dBm");
+    if (k->has_last) {
+        s_text(k->last, st, sizeof st);
+        fg(col);
+        draw_bold(dx0 + 10, vy, st);
+    }
 
-    int y = mcy + 32;
-    char v[80];
+    /* bar-graph S-meter */
+    int my = dy0 + dh + 22;
+    fg(C_DIM);
+    draw_caps(dx0, my - 8, T(T_LEGEND));
+    draw_bar_meter(dx0, my, dw, k->last, k->has_last, k->base, k->has_base);
+
+    /* value table */
+    int y = my + 16 + 9 + font_s_asc + 18, rh = font_asc + 18;
     for (int i = 0; i < 5; i++) {
-        if (y + font_asc > ry1 - 6) break;
+        if (y + rh > ry1 - 6) break;
         int lbl = i == 0 ? T_BASE : i == 1 ? T_DELTA : i == 2 ? T_MINMAX : i == 3 ? T_SAMPLES : T_NEXT;
         int vc = C_FG;
-        if (i == 0) { if (k->has_base) { s_text(k->base, st, sizeof st); snprintf(v, sizeof v, "%s  (%.0f dBm)", st, S9_DBM + k->base); } else snprintf(v, sizeof v, "–"); }
+        if (i == 0) { if (k->has_base) { s_text(k->base, st, sizeof st); snprintf(v, sizeof v, "%s  ·  %.0f dBm", st, S9_DBM + k->base); } else snprintf(v, sizeof v, "–"); }
         else if (i == 1) {
             if (k->has_base && k->has_last) {
                 double d = k->last - k->base;
@@ -2091,11 +2093,15 @@ static void draw_right(void)
             else if (rstate == R_LOST || cur_ch < 0) { snprintf(v, sizeof v, "%s", T(T_LINK_LOST)); vc = C_RED; }
             else snprintf(v, sizeof v, "%s m ...", ch[cur_ch].name);
         }
+        fg(C_BEZ_HI);
+        gfx_fill_rect(dx0, y, dw, 1);
+        int ty = y + (rh + font_asc) / 2;
         fg(C_DIM);
-        draw_text(rx0 + 14, y, T(lbl));
+        fit_text(FONT_SMALL, T(lbl), dw - text_w(v) - 14, s, sizeof s);
+        draw_caps(dx0, y + (rh + font_s_asc) / 2 + 1, s);
         fg(vc);
-        draw_text(rx0 + 14, y + font_asc + 4, v);
-        y += 2 * font_asc + 12;
+        draw_text(dx0 + dw - text_w(v), ty, v);
+        y += rh;
     }
 }
 
@@ -2221,8 +2227,7 @@ static void draw_field(Field *f, int x, int y, int w, int h, int focus)
     int avail = w - 12;
     fg(C_SCOPE);
     gfx_fill_rect(x, y, w, h);
-    fg(focus ? C_AMBER : C_BEZ_HI);
-    gfx_rect(x, y, w - 1, h - 1);
+    draw_frame(x, y, w, h, focus ? C_ACCENT : C_KEY_HI);
     if (f->cur > (int)strlen(f->s)) f->cur = (int)strlen(f->s);
     if (text_w(f->s) <= avail) f->off = 0;
     if (f->off > f->cur) f->off = f->cur;
@@ -2242,8 +2247,8 @@ static void draw_field(Field *f, int x, int y, int w, int h, int focus)
     fg(C_FG);
     draw_text(x + 6, ty, b);
     if (focus) {
-        fg(C_AMBER);
-        gfx_fill_rect(x + 6 + span_w(f->s, f->off, f->cur), y + 4, 2, h - 8);
+        fg(C_ACCENT);
+        gfx_fill_rect(x + 6 + span_w(f->s, f->off, f->cur), y + 5, 2, h - 10);
     }
 }
 
@@ -2272,14 +2277,14 @@ static void draw_dialog_frame(int x, int y, int w, int h, const char *title)
     gfx_fill_rect(x + 6, y + 6, w, h);
     fg(C_PANEL);
     gfx_fill_rect(x, y, w, h);
-    fg(C_BEZ_HI);
-    gfx_rect(x, y, w - 1, h - 1);
-    fg(C_AMBER);
-    gfx_fill_rect(x + 14, y + 12, 4, 22);
+    draw_frame(x, y, w, h, C_KEY_HI);
+    fg(C_ACCENT);
+    gfx_fill_rect(x, y, w, 2);
+    gfx_fill_rect(x + 16, y + 16, 3, font_b_asc + 2);
     fg(C_FG);
-    draw_bold(x + 26, y + 23 + font_b_asc / 2, title);
-    fg(C_BEZ_LO);
-    gfx_line(x + 1, y + 45, x + w - 2, y + 45);
+    draw_bold(x + 28, y + 16 + font_b_asc, title);
+    fg(C_BEZ_HI);
+    gfx_fill_rect(x + 1, y + 45, w - 2, 1);
     add_reg(x, y, w, h, RG_DIALOG);
 }
 
@@ -2547,7 +2552,7 @@ static void option_row(int x, int y, int labw, int w, const char *label, int gro
     int kx = x + labw, kw = (w - labw - (n - 1) * 6) / n;
     for (int i = 0; i < n; i++) {
         int on = st.opt[group] == i;
-        draw_key(kx, y, kw, 30, on ? C_KEY_SEL : C_KEY, 1, labels[i], on ? C_AMBER : -1, 1);
+        draw_key(kx, y, kw, 30, on ? C_KEY_SEL : C_KEY, 1, labels[i], on ? C_ACCENT : -1, 1);
         add_reg(kx, y, kw, 30, RG_OPT + group * 16 + i);
         kx += kw + 6;
     }
@@ -2566,7 +2571,7 @@ static void draw_settings(void)
 
     /* serial port list */
     fg(C_DIM);
-    draw_text(lx, y + font_asc, T(T_SET_PORT));
+    draw_caps(lx, y + font_asc, T(T_SET_PORT));
     y += font_asc + 8;
     int rowh = 24;
     st.pvis = 5;
@@ -2633,14 +2638,14 @@ static void draw_settings(void)
     /* channel table */
     y = dy + 62;
     fg(C_DIM);
-    draw_text(rx, y + font_asc, T(T_CHANNELS));
+    draw_caps(rx, y + font_asc, T(T_CHANNELS));
     y += font_asc + 8;
     int enw = 36, delw = 32, namew = rwid * 32 / 100, freqw = rwid - enw - namew - delw - 18;
     int xn = rx + enw + 6, xf = xn + namew + 6, xd = xf + freqw + 6;
     fg(C_DIM);
-    draw_text(rx, y + font_asc, T(T_ON_CH));
-    draw_text(xn, y + font_asc, T(T_NAME));
-    draw_text(xf, y + font_asc, T(T_FREQ));
+    draw_caps(rx, y + font_asc, T(T_ON_CH));
+    draw_caps(xn, y + font_asc, T(T_NAME));
+    draw_caps(xf, y + font_asc, T(T_FREQ));
     y += font_asc + 8;
     int crow = 32, bottom = dy + dh - 64 - 44;
     st.cvis = (bottom - y) / crow;
@@ -2768,29 +2773,37 @@ static void redraw(void)
     /* top bar */
     fg(C_PANEL);
     gfx_fill_rect(0, 0, ww, TOP_H);
-    fg(C_BEZ_LO);
-    gfx_line(0, TOP_H, ww, TOP_H);
-    fg(C_AMBER);
-    gfx_fill_rect(14, 14, 4, TOP_H - 28);
+    fg(C_BEZ_HI);
+    gfx_fill_rect(0, TOP_H - 1, ww, 1);
+    fg(C_ACCENT);
+    gfx_fill_rect(14, TOP_H / 2 - 7, 14, 14);
+    fg(C_PANEL);
+    gfx_fill_rect(18, TOP_H / 2 - 3, 6, 6);
     fg(C_FG);
-    draw_bold(26, TOP_H / 2 + font_b_asc / 2 - 2, "NOISE NEXT");
-    fg(C_DIM);
+    int tb = TOP_H / 2 + font_b_asc / 2 - 1;
+    draw_bold(38, tb, "NOISE NEXT");
+    int x = 38 + bold_w("NOISE NEXT") + 12;
     snprintf(s, sizeof s, "v%s", VERSION);
-    draw_text(26 + bold_w("NOISE NEXT") + 12, TOP_H / 2 + font_asc / 2 - 1, s);
-    draw_text(26 + bold_w("NOISE NEXT") + 12 + text_w(s) + 24, TOP_H / 2 + font_asc / 2 - 1, T(T_RX_ONLY));
+    draw_frame(x, TOP_H / 2 - 10, caps_w(s) + 14, 20, C_BEZ_HI);
+    fg(C_DIM);
+    draw_caps(x + 7, TOP_H / 2 + font_s_asc / 2, s);
+    x += caps_w(s) + 14 + 18;
+    draw_text(x, TOP_H / 2 + font_asc / 2 - 1, T(T_RX_ONLY));
 
-    int ix = ww - 14, iy = TOP_H / 2 + font_asc / 2 - 1;
+    int ix = ww - 14, iy = TOP_H / 2 - 11;
     const char *l_rec = "REC", *l_rx = "RX", *l_cat = using_hamlib() ? "HAMLIB" : "CAT";
-    ix -= 15 + text_w(l_rec) + 18; draw_indicator(ix, iy, l_rec, rstate != R_IDLE, C_RED);
-    ix -= 15 + text_w(l_rx) + 18;  draw_indicator(ix, iy, l_rx, rstate == R_SETTLE || rstate == R_SAMPLE, C_AMBER);
-    ix -= 15 + text_w(l_cat) + 18;
+    ix -= chip_w(l_rec); draw_indicator(ix, iy, l_rec, rstate != R_IDLE, C_RED);
+    ix -= chip_w(l_rx) + 6; draw_indicator(ix, iy, l_rx, rstate == R_SETTLE || rstate == R_SAMPLE, C_AMBER);
+    ix -= chip_w(l_cat) + 6;
     if (rstate == R_LOST) draw_indicator(ix, iy, l_cat, 1, C_RED);
     else draw_indicator(ix, iy, l_cat, radio_connected() && rstate != R_IDLE, C_GREEN);
     if (cfg.demo) {
-        ix -= text_w("DEMO") + 22;
+        int dw = caps_w("DEMO") + 16;
+        ix -= dw + 6;
         fg(C_AMBER);
-        gfx_rect(ix - 6, iy - font_asc - 2, text_w("DEMO") + 12, font_asc + 8);
-        draw_text(ix, iy, "DEMO");
+        gfx_fill_rect(ix, iy, dw, 22);
+        fg(C_BG);
+        draw_caps(ix + 8, iy + (22 + font_s_asc) / 2, "DEMO");
     }
 
     draw_panel(sb_x, sb_y, sb_x + SIDE_W, cy1, T(T_CHANNELS));
@@ -2884,6 +2897,8 @@ void app_started(void)
 {
     font_asc = gfx_font_ascent(FONT_NORMAL);
     font_b_asc = gfx_font_ascent(FONT_BOLD);
+    font_s_asc = gfx_font_ascent(FONT_SMALL);
+    font_l_asc = gfx_font_ascent(FONT_LARGE);
     need_layout = need_redraw = 1;
 #ifdef TEST_HOOK
     TEST_HOOK

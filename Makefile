@@ -7,7 +7,8 @@ SRC      = $(APP).c
 HDR      = platform.h
 
 # ---- Linux ----------------------------------------------------------
-LIBS     = -lX11 -lm
+XFT_CFLAGS := $(shell pkg-config --cflags xft 2>/dev/null || echo -I/usr/include/freetype2)
+LIBS     = -lX11 -lXft -lm
 # Hamlib:  make HAMLIB=1   (sudo apt install libhamlib-dev)
 ifeq ($(HAMLIB),1)
 CFLAGS  += -DUSE_HAMLIB
@@ -15,7 +16,7 @@ LIBS    += -lhamlib
 endif
 
 $(APP): $(SRC) plat_x11.c $(HDR)
-	$(CC) $(CFLAGS) -o $@ $(SRC) plat_x11.c $(LIBS)
+	$(CC) $(CFLAGS) $(XFT_CFLAGS) -o $@ $(SRC) plat_x11.c $(LIBS)
 
 # ---- Windows (cross-compiled on Ubuntu: sudo apt install mingw-w64) ----
 WINCC    = x86_64-w64-mingw32-gcc
