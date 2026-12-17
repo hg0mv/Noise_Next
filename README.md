@@ -101,7 +101,7 @@ If the radio does not answer three readings in a row, Noise Next does not stop. 
 3. Take `samples` readings, `sample_ms` apart
 4. Store the `percentile`-th percentile (default: 20 %) as the noise floor
 
-With 11 channels and the default settings one cycle takes about 17 seconds; a new cycle starts every `interval_s` seconds (default 60).
+With 11 channels and the default settings one cycle takes about 17 seconds; a new cycle starts every `interval_s` seconds (default 60). The cycle time is for **all channels together**, not per band: a channel is measured for `settle_ms + samples × sample_ms` plus the CAT time. If a round takes longer than the cycle time, the next one simply starts at once; the right panel shows how long the last cycle took (amber when it is longer). Slow CAT links (for example an FT-857 at 9600 baud through Hamlib) need a longer `sample_ms`, such as 300 ms, for stable readings: the **Slow CAT** button in Settings sets cautious values (800 ms settle, 6 readings, 400 ms apart). The program also helps itself: an S0 / empty reading on a channel that is clearly louder is asked again (and counted as *dropped* on the right panel), and read errors make the wait between readings longer by itself, up to +600 ms, which good readings take back slowly. After every band change the frequency is read back; if the radio did not go there, the program tries again (3 times) and otherwise skips that channel for the cycle, so no reading of the wrong band is logged. Skipped channels are listed on the right panel (*Did not tune*).
 
 ## Settings
 
