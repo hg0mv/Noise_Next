@@ -145,7 +145,7 @@ enum { T_START, T_STOP, T_TIMELINE, T_HEATMAP, T_RANGE, T_MARK, T_LANG,
        T_CTRL, T_BK_NATIVE, T_BK_HAMLIB, T_BK_RIGCTLD, T_MODEL_FMT, T_NOMODELS, T_SELECTED,
        T_NATIVE_NOTE, T_EXT_NOTE, T_OWN_NOTE, T_PORT, T_LIST, T_BAUD_DEF, T_TEST, T_SERVER,
        T_KEEPON, T_APPLY, T_CLOSE, T_RDLG_KEYS, T_TESTING, T_NAT_OK, T_RIG_SAVED, T_SEL_MODEL,
-       T_KEEPON_NOTE, T_SETTLE, T_NSAMP, T_SAMPMS, T_LASTCYC, T_CYC_HINT,
+       T_KEEPON_NOTE, T_SETTLE, T_NSAMP, T_SAMPMS, T_LASTCYC, T_CYC_HINT, T_DROPPED, T_SLOWCAT, T_FASTCAT,
        T_COUNT };
 
 static const char *txt[2][T_COUNT] = {
@@ -192,7 +192,7 @@ static const char *txt[2][T_COUNT] = {
     "Rádió beállítások mentve.", "Válassz rádió modellt a listából.",
     "DTR/RTS vonalról táplált CAT illesztőhöz",
     "Beállási idő (ms)", "Mérés / csatorna", "Mérésköz (ms)",
-    "Utolsó ciklus hossza", "minden csatorna, kb. %d mp kell" },
+    "Utolsó ciklus", "minden csatorna, kb. %d mp kell", "elvetve", "Lassú CAT", "Alap" },
   { "Start logging", "Stop", "Timeline", "Heatmap", "Range", "Mark", "Magyar",
     "Ready. Start: Start logging (Space).", "Logging", "Logging stopped, radio restored.",
     "No answer from the radio - check the port and CAT rate.",
@@ -236,7 +236,7 @@ static const char *txt[2][T_COUNT] = {
     "Radio settings saved.", "Select a radio model from the list.",
     "for a CAT interface powered from DTR/RTS",
     "Settle time (ms)", "Readings / channel", "Reading interval (ms)",
-    "Last cycle took", "all channels, needs about %d s" }
+    "Last cycle", "all channels, needs about %d s", "dropped", "Slow CAT", "Default" }
 };
 #define T(i) txt[cfg.lang][i]
 
@@ -1006,6 +1006,10 @@ static int    rstate = R_IDLE;
 static long   t_next, next_cycle, retry_at;
 static int    cur_ch = -1, nsamp, read_errors, cycles, retries;
 static long   cyc_start, last_cycle_ms;   /* how long the last full cycle took */
+/* slow CAT links: extra wait learnt while logging (read errors and empty S0
+   readings make it longer, a long run of good readings shorter again) */
+#define ADAPT_MAX 600
+static int    adapt_ms, susp_tries, n_dropped, last_dropped;   /* dropped: in this / the last cycle */
 static int    prof_dirty = 1;       /* daily profile must be recomputed */
 static double samp_db[MAXSAMP];
 static int    samp_raw[MAXSAMP];
@@ -1078,6 +1082,8 @@ static void start_logging(void)
     rstate = R_WAIT;
     next_cycle = now_ms();
     read_errors = 0;
+    adapt_ms = susp_tries = n_dropped = last_dropped = 0;
+    last_cycle_ms = 0;
     set_status(T(T_LOGGING));
 }
 
@@ -1117,6 +1123,9 @@ static void record(int c)
     need_redraw = 1;
 }
 
+/* the bottom of the S-meter: raw 0 (built-in CAT) or S0 = -54 dB (Hamlib) */
+static int is_floor(int raw, double db) { return raw >= 0 ? raw == 0 : db <= -53.5; }
+
 static void step_logging(void)
 {
     if (rstate == R_IDLE) return;
@@ -1130,13 +1139,14 @@ static void step_logging(void)
         cur_ch = next_enabled(0);
         if (cur_ch < 0) { stop_logging(1, NULL); return; }
         if (radio_enter(cur_ch) < 0) { link_lost(); return; }
-        t_next = now_ms() + cfg.settle_ms;
+        t_next = now_ms() + cfg.settle_ms + adapt_ms;
         rstate = R_SETTLE;
         need_redraw = 1;
         break;
     case R_SETTLE:
         if (t < t_next) return;
         nsamp = 0;
+        susp_tries = 0;
         rstate = R_SAMPLE;
         t_next = t;
         break;
@@ -1145,20 +1155,38 @@ static void step_logging(void)
         int raw; double db;
         if (radio_read(&raw, &db) < 0) {
             if (++read_errors >= 3) { link_lost(); return; }
-            t_next = t + cfg.sample_ms;
+            adapt_ms = adapt_ms + 100 > ADAPT_MAX ? ADAPT_MAX : adapt_ms + 100;
+            t_next = now_ms() + cfg.sample_ms + adapt_ms;
             return;
         }
         read_errors = 0;
+        /* an S0 / empty reading while the channel is clearly louder: slow
+           interfaces sometimes answer before the meter is read. Asked again
+           (twice at most), and the radio gets a little more time from now on. */
+        if (is_floor(raw, db) && susp_tries < 2) {
+            double ref = -1e9;
+            if (nsamp > 0) { double tmp[MAXSAMP]; memcpy(tmp, samp_db, sizeof(double) * nsamp); ref = percentile(tmp, nsamp, 50); }
+            else if (ch[cur_ch].has_last) ref = ch[cur_ch].last;
+            if (ref >= db + 12) {
+                susp_tries++;
+                n_dropped++;
+                adapt_ms = adapt_ms + 40 > ADAPT_MAX ? ADAPT_MAX : adapt_ms + 40;
+                t_next = now_ms() + cfg.sample_ms + adapt_ms;
+                return;
+            }
+        }
+        susp_tries = 0;
+        adapt_ms = adapt_ms > 15 ? adapt_ms - 15 : 0;   /* a good reading: a little faster again */
         samp_db[nsamp] = db;
         samp_raw[nsamp] = raw;
         nsamp++;
-        t_next = t + cfg.sample_ms;
+        t_next = now_ms() + cfg.sample_ms + adapt_ms;
         if (nsamp < cfg.samples) return;
         record(cur_ch);
         cur_ch = next_enabled(cur_ch + 1);
-        if (cur_ch < 0) { last_cycle_ms = now_ms() - cyc_start; rstate = R_WAIT; need_redraw = 1; return; }
+        if (cur_ch < 0) { last_cycle_ms = now_ms() - cyc_start; last_dropped = n_dropped; n_dropped = 0; rstate = R_WAIT; need_redraw = 1; return; }
         if (radio_enter(cur_ch) < 0) { link_lost(); return; }
-        t_next = now_ms() + cfg.settle_ms;
+        t_next = now_ms() + cfg.settle_ms + adapt_ms;
         rstate = R_SETTLE;
         need_redraw = 1;
         break;
@@ -2135,7 +2163,9 @@ static void draw_right(void)
         else if (i == 2) { if (k->n24) { char a[16], b[16]; s_text(k->min24, a, sizeof a); s_text(k->max24, b, sizeof b); snprintf(v, sizeof v, "%s / %s", a, b); } else snprintf(v, sizeof v, "–"); }
         else if (i == 3) snprintf(v, sizeof v, "%d", k->n24);
         else if (i == 5) {                    /* longer than the cycle time: the next one starts at once */
-            snprintf(v, sizeof v, "%.0f %s", last_cycle_ms / 1000.0, T(T_SEC));
+            int o = snprintf(v, sizeof v, "%.0f %s", last_cycle_ms / 1000.0, T(T_SEC));
+            if (adapt_ms) o += snprintf(v + o, sizeof v - o, " · +%d ms", adapt_ms);
+            if (last_dropped) snprintf(v + o, sizeof v - o, " · %d %s", last_dropped, T(T_DROPPED));
             if (last_cycle_ms > cfg.interval_s * 1000L) vc = C_AMBER;
         }
         else {
@@ -2166,7 +2196,7 @@ typedef struct { int x, y, w, h, id; } Region;
 static Region reg[MAXREG];
 static int    nreg;
 
-enum { RG_DIALOG = 1, RG_RADIO, RG_ADD, RG_DEF, RG_SAVE, RG_CANCEL, RG_MK_OK,
+enum { RG_DIALOG = 1, RG_RADIO, RG_SLOW, RG_FAST, RG_ADD, RG_DEF, RG_SAVE, RG_CANCEL, RG_MK_OK,
        RG_FIELD = 1000, RG_CHEN = 3000, RG_CHDEL = 4000, RG_OPT = 5000,
        RG_RD = 6000, RG_RD_MODEL = 7000, RG_RD_PORT = 8000 };
 
@@ -3181,6 +3211,13 @@ static void draw_settings(void)
                 fg(atoi(st.interval.s) * 1000L < ms ? C_AMBER : C_DIM);
                 draw_text(lx + labw + 92, y + (30 + font_asc) / 2 - 1, s);
             }
+            if (f == 2) {                     /* presets: a slow interface / the defaults */
+                int kx = lx + labw + 92, kw = (lwid - labw - 92 - 6) / 2;
+                draw_key(kx, y, kw, 30, C_KEY, 1, T(T_SLOWCAT), -1, 1);
+                add_reg(kx, y, kw, 30, RG_SLOW);
+                draw_key(kx + kw + 6, y, kw, 30, C_KEY, 1, T(T_FASTCAT), -1, 1);
+                add_reg(kx + kw + 6, y, kw, 30, RG_FAST);
+            }
             y += rs;
         }
     }
@@ -3275,6 +3312,16 @@ static void settings_click(int x, int y)
         if (f) { settings_focus(id - RG_FIELD); field_click(f, x, reg[r].x); }
     } else switch (id) {
     case RG_RADIO: open_radio_dialog(); break;
+    case RG_SLOW:                            /* slow CAT interface: more time, fewer readings */
+        field_set(&st.settle, "800", 4, FK_DIGITS);
+        field_set(&st.nsamp, "6", 2, FK_DIGITS);
+        field_set(&st.sampms, "400", 4, FK_DIGITS);
+        break;
+    case RG_FAST:
+        field_set(&st.settle, "400", 4, FK_DIGITS);
+        field_set(&st.nsamp, "10", 2, FK_DIGITS);
+        field_set(&st.sampms, "100", 4, FK_DIGITS);
+        break;
     case RG_ADD:
         if (st.n < MAXCH) { set_row(st.n, "", 0, 1); st.n++; settings_focus(SF + 2 * (st.n - 1)); }
         break;
