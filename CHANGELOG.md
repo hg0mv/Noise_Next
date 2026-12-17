@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tuning is checked: after every band change the frequency is read back from the radio; if the radio did not go there, the command is sent again (3 tries, a little longer wait each time). A channel the radio still does not tune to is skipped in that cycle instead of logging the noise of the wrong band, and the right panel names it (*Did not tune*)
 - Slow CAT interfaces: an S0 / empty reading while the channel is clearly louder (12 dB or more) is asked again, twice at most, and not counted; the right panel shows how many were dropped in the last cycle
 - The wait between readings adapts itself: read errors and dropped readings add time (up to +600 ms), every good reading takes a little back
 - Settings: **Slow CAT** button (settle 800 ms, 6 readings, 400 ms apart) and **Default** (400 ms, 10, 100 ms)

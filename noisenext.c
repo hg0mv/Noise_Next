@@ -145,7 +145,7 @@ enum { T_START, T_STOP, T_TIMELINE, T_HEATMAP, T_RANGE, T_MARK, T_LANG,
        T_CTRL, T_BK_NATIVE, T_BK_HAMLIB, T_BK_RIGCTLD, T_MODEL_FMT, T_NOMODELS, T_SELECTED,
        T_NATIVE_NOTE, T_EXT_NOTE, T_OWN_NOTE, T_PORT, T_LIST, T_BAUD_DEF, T_TEST, T_SERVER,
        T_KEEPON, T_APPLY, T_CLOSE, T_RDLG_KEYS, T_TESTING, T_NAT_OK, T_RIG_SAVED, T_SEL_MODEL,
-       T_KEEPON_NOTE, T_SETTLE, T_NSAMP, T_SAMPMS, T_LASTCYC, T_CYC_HINT, T_DROPPED, T_SLOWCAT, T_FASTCAT,
+       T_KEEPON_NOTE, T_SETTLE, T_NSAMP, T_SAMPMS, T_LASTCYC, T_CYC_HINT, T_DROPPED, T_SLOWCAT, T_FASTCAT, T_SKIPPED,
        T_COUNT };
 
 static const char *txt[2][T_COUNT] = {
@@ -192,7 +192,7 @@ static const char *txt[2][T_COUNT] = {
     "Rádió beállítások mentve.", "Válassz rádió modellt a listából.",
     "DTR/RTS vonalról táplált CAT illesztőhöz",
     "Beállási idő (ms)", "Mérés / csatorna", "Mérésköz (ms)",
-    "Utolsó ciklus", "minden csatorna, kb. %d mp kell", "elvetve", "Lassú CAT", "Alap" },
+    "Utolsó ciklus", "minden csatorna, kb. %d mp kell", "Eldobott olvasás", "Lassú CAT", "Alap", "Nem hangolt át" },
   { "Start logging", "Stop", "Timeline", "Heatmap", "Range", "Mark", "Magyar",
     "Ready. Start: Start logging (Space).", "Logging", "Logging stopped, radio restored.",
     "No answer from the radio - check the port and CAT rate.",
@@ -236,7 +236,7 @@ static const char *txt[2][T_COUNT] = {
     "Radio settings saved.", "Select a radio model from the list.",
     "for a CAT interface powered from DTR/RTS",
     "Settle time (ms)", "Readings / channel", "Reading interval (ms)",
-    "Last cycle", "all channels, needs about %d s", "dropped", "Slow CAT", "Default" }
+    "Last cycle", "all channels, needs about %d s", "Dropped readings", "Slow CAT", "Default", "Did not tune" }
 };
 #define T(i) txt[cfg.lang][i]
 
@@ -1010,6 +1010,8 @@ static long   cyc_start, last_cycle_ms;   /* how long the last full cycle took *
    readings make it longer, a long run of good readings shorter again) */
 #define ADAPT_MAX 600
 static int    adapt_ms, susp_tries, n_dropped, last_dropped;   /* dropped: in this / the last cycle */
+static int    n_skipped, last_skipped;   /* channels the radio did not tune to */
+static char   skip_names[80], last_skip_names[80];
 static int    prof_dirty = 1;       /* daily profile must be recomputed */
 static double samp_db[MAXSAMP];
 static int    samp_raw[MAXSAMP];
@@ -1082,7 +1084,8 @@ static void start_logging(void)
     rstate = R_WAIT;
     next_cycle = now_ms();
     read_errors = 0;
-    adapt_ms = susp_tries = n_dropped = last_dropped = 0;
+    adapt_ms = susp_tries = n_dropped = last_dropped = n_skipped = last_skipped = 0;
+    skip_names[0] = last_skip_names[0] = 0;
     last_cycle_ms = 0;
     set_status(T(T_LOGGING));
 }
@@ -1123,6 +1126,57 @@ static void record(int c)
     need_redraw = 1;
 }
 
+/* the frequency the radio is on now (read back after tuning) */
+static int radio_get_freq(double *hz)
+{
+    if (using_hamlib()) return rig_get_freq(hz);
+    char r[32];
+    if (cat_get("FA;", r, sizeof r) < 0 || strlen(r) < 4) return -1;
+    *hz = atof(r + 2);
+    return 0;
+}
+
+/* Tune to channel c and check that the radio really went there; some radios
+ * (or slow interfaces) miss a command now and then. Up to 3 tries, a little
+ * longer wait each time. 0 = on the channel, 1 = it did not go (skip it this
+ * cycle), -1 = no answer at all (link lost). */
+static int tune(int c)
+{
+    for (int a = 0; a < 3; a++) {
+        if (radio_enter(c) < 0) return -1;
+        sleep_ms(100 + adapt_ms / 2 + a * 200);
+        double f;
+        if (radio_get_freq(&f) == 0 && fabs(f - (double)ch[c].freq) <= 20) return 0;
+        adapt_ms = adapt_ms + 50 > ADAPT_MAX ? ADAPT_MAX : adapt_ms + 50;
+    }
+    return 1;
+}
+
+/* the next channel from "from" that the radio tunes to; -1 = end of cycle, -2 = link lost */
+static int goto_channel(int from)
+{
+    for (int c = next_enabled(from); c >= 0; c = next_enabled(c + 1)) {
+        int r = tune(c);
+        if (r < 0) return -2;
+        if (r == 0) return c;
+        n_skipped++;
+        size_t l = strlen(skip_names);
+        snprintf(skip_names + l, sizeof skip_names - l, "%s%s m", l ? ", " : "", ch[c].name);
+    }
+    return -1;
+}
+
+static void end_cycle(void)
+{
+    last_cycle_ms = now_ms() - cyc_start;
+    last_dropped = n_dropped; n_dropped = 0;
+    last_skipped = n_skipped; n_skipped = 0;
+    snprintf(last_skip_names, sizeof last_skip_names, "%s", skip_names); skip_names[0] = 0;
+    cur_ch = -1;
+    rstate = R_WAIT;
+    need_redraw = 1;
+}
+
 /* the bottom of the S-meter: raw 0 (built-in CAT) or S0 = -54 dB (Hamlib) */
 static int is_floor(int raw, double db) { return raw >= 0 ? raw == 0 : db <= -53.5; }
 
@@ -1136,9 +1190,10 @@ static void step_logging(void)
         next_cycle = t + cfg.interval_s * 1000L;
         cyc_start = t;
         cycles++;
-        cur_ch = next_enabled(0);
-        if (cur_ch < 0) { stop_logging(1, NULL); return; }
-        if (radio_enter(cur_ch) < 0) { link_lost(); return; }
+        if (next_enabled(0) < 0) { stop_logging(1, NULL); return; }
+        cur_ch = goto_channel(0);
+        if (cur_ch == -2) { link_lost(); return; }
+        if (cur_ch < 0) { end_cycle(); return; }
         t_next = now_ms() + cfg.settle_ms + adapt_ms;
         rstate = R_SETTLE;
         need_redraw = 1;
@@ -1183,9 +1238,9 @@ static void step_logging(void)
         t_next = now_ms() + cfg.sample_ms + adapt_ms;
         if (nsamp < cfg.samples) return;
         record(cur_ch);
-        cur_ch = next_enabled(cur_ch + 1);
-        if (cur_ch < 0) { last_cycle_ms = now_ms() - cyc_start; last_dropped = n_dropped; n_dropped = 0; rstate = R_WAIT; need_redraw = 1; return; }
-        if (radio_enter(cur_ch) < 0) { link_lost(); return; }
+        cur_ch = goto_channel(cur_ch + 1);
+        if (cur_ch == -2) { link_lost(); return; }
+        if (cur_ch < 0) { end_cycle(); return; }
         t_next = now_ms() + cfg.settle_ms + adapt_ms;
         rstate = R_SETTLE;
         need_redraw = 1;
@@ -2147,10 +2202,13 @@ static void draw_right(void)
 
     /* value table */
     int y = my + 16 + 9 + font_s_asc + 18, rh = font_asc + 18;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         if (y + rh > ry1 - 6) break;
-        if (i == 5 && !last_cycle_ms) break;
-        int lbl = i == 0 ? T_BASE : i == 1 ? T_DELTA : i == 2 ? T_MINMAX : i == 3 ? T_SAMPLES : i == 4 ? T_NEXT : T_LASTCYC;
+        if (i >= 5 && !last_cycle_ms) break;
+        if (i == 6 && !last_dropped) continue;
+        if (i == 7 && !last_skipped) continue;
+        int lbl = i == 0 ? T_BASE : i == 1 ? T_DELTA : i == 2 ? T_MINMAX : i == 3 ? T_SAMPLES : i == 4 ? T_NEXT :
+                  i == 5 ? T_LASTCYC : i == 6 ? T_DROPPED : T_SKIPPED;
         int vc = C_FG;
         if (i == 0) { if (k->has_base) { s_text(k->base, st, sizeof st); snprintf(v, sizeof v, "%s  ·  %.0f dBm", st, S9_DBM + k->base); } else snprintf(v, sizeof v, "–"); }
         else if (i == 1) {
@@ -2164,9 +2222,13 @@ static void draw_right(void)
         else if (i == 3) snprintf(v, sizeof v, "%d", k->n24);
         else if (i == 5) {                    /* longer than the cycle time: the next one starts at once */
             int o = snprintf(v, sizeof v, "%.0f %s", last_cycle_ms / 1000.0, T(T_SEC));
-            if (adapt_ms) o += snprintf(v + o, sizeof v - o, " · +%d ms", adapt_ms);
-            if (last_dropped) snprintf(v + o, sizeof v - o, " · %d %s", last_dropped, T(T_DROPPED));
+            if (adapt_ms) snprintf(v + o, sizeof v - o, " · +%d ms", adapt_ms);
             if (last_cycle_ms > cfg.interval_s * 1000L) vc = C_AMBER;
+        }
+        else if (i == 6) snprintf(v, sizeof v, "%d", last_dropped);
+        else if (i == 7) {                    /* the radio did not tune there, even after 3 tries */
+            fit_text(FONT_NORMAL, last_skip_names, dw / 2, v, sizeof v);
+            vc = C_AMBER;
         }
         else {
             if (rstate == R_IDLE) snprintf(v, sizeof v, "–");
