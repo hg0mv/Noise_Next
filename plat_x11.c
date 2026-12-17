@@ -16,6 +16,8 @@
 #include <unistd.h>
 #include <termios.h>
 #include <time.h>
+#include <dirent.h>
+#include <limits.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 
@@ -60,6 +62,70 @@ const char *plat_config_hint(void)
 }
 
 int plat_mkdir(const char *path) { return (mkdir(path, 0755) == 0 || errno == EEXIST) ? 0 : -1; }
+
+int plat_list_dir(const char *dir, int (*cb)(const char *name, void *ud), void *ud)
+{
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (cb(e->d_name, ud)) break;
+    }
+    closedir(d);
+    return 0;
+}
+
+/* ================================================================== */
+/* serial port list                                                    */
+/* ================================================================== */
+
+typedef struct { PlatPort *out; int max, n; const char *dir; int by_id; } PortScan;
+
+static int port_known(const PortScan *ps, const char *dev)
+{
+    for (int i = 0; i < ps->n; i++) if (!strcmp(ps->out[i].dev, dev)) return 1;
+    return 0;
+}
+
+static int port_cb(const char *name, void *ud)
+{
+    PortScan *ps = ud;
+    if (ps->n >= ps->max) return 1;
+    char path[PATH_MAX], real[PATH_MAX];
+    if (!ps->by_id && strncmp(name, "ttyUSB", 6) && strncmp(name, "ttyACM", 6)) return 0;
+    snprintf(path, sizeof path, "%s/%s", ps->dir, name);
+    if (!realpath(path, real)) return 0;
+    const char *dev = strrchr(real, '/');
+    dev = dev ? dev + 1 : real;
+    if (!ps->by_id && port_known(ps, dev)) return 0;      /* already listed by id */
+    if (strlen(path) >= sizeof ps->out[0].path || strlen(dev) >= sizeof ps->out[0].dev) return 0;
+    PlatPort *p = &ps->out[ps->n++];
+    snprintf(p->path, sizeof p->path, "%.255s", path);
+    snprintf(p->label, sizeof p->label, "%.255s", name);
+    snprintf(p->dev, sizeof p->dev, "%.63s", dev);
+    return 0;
+}
+
+static int port_cmp(const void *a, const void *b)
+{
+    return strcmp(((const PlatPort *)a)->label, ((const PlatPort *)b)->label);
+}
+
+/* /dev/serial/by-id first (stable names that survive re-plugging),
+ * then any /dev/ttyUSB* or /dev/ttyACM* not covered by them */
+int plat_list_ports(PlatPort *out, int max)
+{
+    PortScan ps = { out, max, 0, "/dev/serial/by-id", 1 };
+    plat_list_dir(ps.dir, port_cb, &ps);
+    qsort(out, (size_t)ps.n, sizeof *out, port_cmp);
+    int nid = ps.n;
+    ps.dir = "/dev";
+    ps.by_id = 0;
+    plat_list_dir(ps.dir, port_cb, &ps);
+    qsort(out + nid, (size_t)(ps.n - nid), sizeof *out, port_cmp);
+    return ps.n;
+}
 
 /* ================================================================== */
 /* serial port                                                         */
@@ -153,6 +219,8 @@ void ser_write_emergency(const char *s)
 
 static Display *dpy;
 static Window   win;
+static XIM      xim;
+static XIC      xic;
 static Pixmap   back;
 static GC       gc;
 static XFontSet fs[2];
@@ -224,6 +292,68 @@ static int fontset_ascent(XFontSet s, int dflt)
     return (a <= 0 || a > 36) ? dflt : a;
 }
 
+/* UTF-8 -> code points for app_char() */
+static void send_text(const char *s, int len)
+{
+    const unsigned char *p = (const unsigned char *)s, *e = p + len;
+    while (p < e) {
+        unsigned c = *p++;
+        int more = 0;
+        if (c >= 0xF0) { c &= 0x07; more = 3; }
+        else if (c >= 0xE0) { c &= 0x0F; more = 2; }
+        else if (c >= 0xC0) { c &= 0x1F; more = 1; }
+        else if (c >= 0x80) continue;                 /* stray continuation byte */
+        while (more-- > 0 && p < e && (*p & 0xC0) == 0x80) c = (c << 6) | (*p++ & 0x3F);
+        if (c >= 32 && c != 127) app_char(c);
+    }
+}
+
+static void key_press(XKeyEvent *ke)
+{
+    char buf[64];
+    int len = 0;
+    KeySym ks = NoSymbol;
+    if (xic) {
+        Status st;
+        len = Xutf8LookupString(xic, ke, buf, (int)sizeof buf - 1, &ks, &st);
+        if (st != XLookupChars && st != XLookupBoth) len = 0;
+    } else {
+        /* no input method: Latin-1 bytes -> UTF-8 */
+        char l1[32];
+        int n = XLookupString(ke, l1, (int)sizeof l1, &ks, NULL);
+        for (int i = 0; i < n && len < (int)sizeof buf - 3; i++) {
+            unsigned char c = (unsigned char)l1[i];
+            if (c < 0x80) buf[len++] = (char)c;
+            else { buf[len++] = (char)(0xC0 | (c >> 6)); buf[len++] = (char)(0x80 | (c & 0x3F)); }
+        }
+    }
+    if (len < 0) len = 0;
+    if (len > 0 && !(ke->state & ControlMask)) send_text(buf, len);
+
+    KeySym k = XLookupKeysym(ke, 0);
+    switch (k) {
+    case XK_space:        app_key(KEY_SPACE); break;
+    case XK_Escape:       app_key(KEY_ESC); break;
+    case XK_Return:
+    case XK_KP_Enter:     app_key(KEY_ENTER); break;
+    case XK_BackSpace:    app_key(KEY_BACKSPACE); break;
+    case XK_Tab:          app_key((ke->state & ShiftMask) ? KEY_BACKTAB : KEY_TAB); break;
+    case XK_ISO_Left_Tab: app_key(KEY_BACKTAB); break;
+    case XK_Left:  case XK_KP_Left:   app_key(KEY_LEFT); break;
+    case XK_Right: case XK_KP_Right:  app_key(KEY_RIGHT); break;
+    case XK_Up:    case XK_KP_Up:     app_key(KEY_UP); break;
+    case XK_Down:  case XK_KP_Down:   app_key(KEY_DOWN); break;
+    case XK_Home:  case XK_KP_Home:   app_key(KEY_HOME); break;
+    case XK_End:   case XK_KP_End:    app_key(KEY_END); break;
+    case XK_Delete: case XK_KP_Delete: app_key(KEY_DELETE); break;
+    case XK_Prior: case XK_KP_Prior:  app_key(KEY_PGUP); break;
+    case XK_Next:  case XK_KP_Next:   app_key(KEY_PGDN); break;
+    default:
+        if (k >= XK_a && k <= XK_z) app_key('A' + (int)(k - XK_a));
+        else if (k >= XK_A && k <= XK_Z) app_key('A' + (int)(k - XK_A));
+    }
+}
+
 int plat_run(const PlatWindow *pw)
 {
     dpy = XOpenDisplay(NULL);
@@ -257,7 +387,7 @@ int plat_run(const PlatWindow *pw)
     ww = pw->width; wh = pw->height;
     win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, ww, wh, 0, pix[pw->bg_color], pix[pw->bg_color]);
     XStoreName(dpy, win, pw->title);
-    XSelectInput(dpy, win, ExposureMask | ButtonPressMask | KeyPressMask |
+    XSelectInput(dpy, win, ExposureMask | ButtonPressMask | ButtonReleaseMask | KeyPressMask | FocusChangeMask |
                            StructureNotifyMask | PointerMotionMask | LeaveWindowMask);
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
@@ -269,6 +399,14 @@ int plat_run(const PlatWindow *pw)
     gc = XCreateGC(dpy, win, 0, NULL);
     if (fallback_font) XSetFont(dpy, gc, fallback_font->fid);
     back = XCreatePixmap(dpy, win, ww, wh, depth);
+
+    /* input method: gives UTF-8 text for typed keys (accents, dead keys) */
+    XSetLocaleModifiers("");
+    xim = XOpenIM(dpy, NULL, NULL, NULL);
+    if (xim) xic = XCreateIC(xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                             XNClientWindow, win, XNFocusWindow, win, (char *)NULL);
+    if (xic) XSetICFocus(xic);
+
     XMapWindow(dpy, win);
     app_resize(ww, wh);
     app_started();
@@ -278,6 +416,7 @@ int plat_run(const PlatWindow *pw)
         while (XPending(dpy)) {
             XEvent ev;
             XNextEvent(dpy, &ev);
+            if (XFilterEvent(&ev, None)) continue;
             switch (ev.type) {
             case Expose:
                 if (ev.xexpose.count == 0) app_resize(ww, wh);
@@ -292,6 +431,17 @@ int plat_run(const PlatWindow *pw)
                 break;
             case ButtonPress:
                 if (ev.xbutton.button == Button1) app_click(ev.xbutton.x, ev.xbutton.y);
+                else if (ev.xbutton.button == Button4) app_wheel(ev.xbutton.x, ev.xbutton.y, 1);
+                else if (ev.xbutton.button == Button5) app_wheel(ev.xbutton.x, ev.xbutton.y, -1);
+                break;
+            case ButtonRelease:
+                if (ev.xbutton.button == Button1) app_release(ev.xbutton.x, ev.xbutton.y);
+                break;
+            case FocusIn:
+                if (xic) XSetICFocus(xic);
+                break;
+            case FocusOut:
+                if (xic) XUnsetICFocus(xic);
                 break;
             case MotionNotify:
                 app_motion(ev.xmotion.x, ev.xmotion.y);
@@ -299,14 +449,9 @@ int plat_run(const PlatWindow *pw)
             case LeaveNotify:
                 app_leave();
                 break;
-            case KeyPress: {
-                KeySym k = XLookupKeysym(&ev.xkey, 0);
-                if (k == XK_space) app_key(KEY_SPACE);
-                else if (k == XK_Escape) app_key(KEY_ESC);
-                else if (k >= XK_a && k <= XK_z) app_key('A' + (int)(k - XK_a));
-                else if (k >= XK_A && k <= XK_Z) app_key('A' + (int)(k - XK_A));
+            case KeyPress:
+                key_press(&ev.xkey);
                 break;
-            }
             case ClientMessage:
                 if ((Atom)ev.xclient.data.l[0] == wm_delete) app_close_request();
                 break;
@@ -322,6 +467,8 @@ int plat_run(const PlatWindow *pw)
         select(xfd + 1, &rf, NULL, NULL, &tv);
     }
 
+    if (xic) XDestroyIC(xic);
+    if (xim) XCloseIM(xim);
     for (int i = 0; i < 2; i++) if (fs[i]) XFreeFontSet(dpy, fs[i]);
     XFreePixmap(dpy, back);
     XFreeGC(dpy, gc);

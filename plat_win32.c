@@ -10,6 +10,7 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <setupapi.h>
 #include <direct.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +71,73 @@ int plat_mkdir(const char *path)
     if (_mkdir(path) == 0) return 0;
     DWORD a = GetFileAttributesA(path);
     return (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) ? 0 : -1;
+}
+
+int plat_list_dir(const char *dir, int (*cb)(const char *name, void *ud), void *ud)
+{
+    char pat[MAX_PATH + 4];
+    WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do {
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        if (cb(fd.cFileName, ud)) break;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return 0;
+}
+
+/* ================================================================== */
+/* serial port list (SetupAPI, "Ports (COM & LPT)" class)              */
+/* ================================================================== */
+
+static const GUID guid_ports = { 0x4D36E978, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } };
+
+static int com_number(const char *s) { return (!strncmp(s, "COM", 3)) ? atoi(s + 3) : 9999; }
+
+static int port_cmp(const void *a, const void *b)
+{
+    return com_number(((const PlatPort *)a)->dev) - com_number(((const PlatPort *)b)->dev);
+}
+
+static void wide_to_utf8(const wchar_t *w, char *buf, int n)
+{
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, n, NULL, NULL) <= 0) buf[0] = 0;
+}
+
+int plat_list_ports(PlatPort *out, int max)
+{
+    int n = 0;
+    HDEVINFO di = SetupDiGetClassDevsW(&guid_ports, NULL, NULL, DIGCF_PRESENT);
+    if (di == INVALID_HANDLE_VALUE) return 0;
+    SP_DEVINFO_DATA dd;
+    dd.cbSize = sizeof dd;
+    for (DWORD i = 0; n < max && SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+        wchar_t wname[64] = L"", wfriendly[256] = L"";
+        HKEY k = SetupDiOpenDevRegKey(di, &dd, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (k == INVALID_HANDLE_VALUE) continue;
+        DWORD type = 0, sz = sizeof wname - sizeof(wchar_t);
+        LONG r = RegQueryValueExW(k, L"PortName", NULL, &type, (BYTE *)wname, &sz);
+        RegCloseKey(k);
+        if (r != ERROR_SUCCESS || type != REG_SZ) continue;
+        wname[63] = 0;
+        char name[64];
+        wide_to_utf8(wname, name, sizeof name);
+        if (strncmp(name, "COM", 3)) continue;              /* skip LPT ports */
+        if (!SetupDiGetDeviceRegistryPropertyW(di, &dd, SPDRP_FRIENDLYNAME, NULL, (BYTE *)wfriendly,
+                                               sizeof wfriendly - sizeof(wchar_t), NULL))
+            wfriendly[0] = 0;
+        wfriendly[255] = 0;
+        PlatPort *p = &out[n++];
+        snprintf(p->path, sizeof p->path, "%s", name);
+        snprintf(p->dev, sizeof p->dev, "%s", name);
+        wide_to_utf8(wfriendly, p->label, sizeof p->label);
+        if (!p->label[0]) snprintf(p->label, sizeof p->label, "%s", name);
+    }
+    SetupDiDestroyDeviceInfoList(di);
+    qsort(out, (size_t)n, sizeof *out, port_cmp);
+    return n;
 }
 
 /* ================================================================== */
@@ -339,6 +407,21 @@ static void window_size_for_client(int cw, int ch, int *w, int *h)
     *h = r.bottom - r.top;
 }
 
+/* WM_CHAR (UTF-16, surrogate pairs arrive as two messages) -> app_char() */
+static void char_message(WPARAM wp)
+{
+    static unsigned hi;
+    unsigned c = (unsigned)wp;
+    if (c >= 0xD800 && c < 0xDC00) { hi = c; return; }
+    if (c >= 0xDC00 && c < 0xE000) {
+        if (!hi) return;
+        c = 0x10000 + ((hi - 0xD800) << 10) + (c - 0xDC00);
+    }
+    hi = 0;
+    if (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0) return;   /* Ctrl+key, not AltGr */
+    if (c >= 32 && c != 127) app_char(c);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     static int tracking;
@@ -358,8 +441,22 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND:
         return 1;
     case WM_LBUTTONDOWN:
+        SetCapture(h);
         app_click(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
+    case WM_LBUTTONUP:
+        ReleaseCapture();
+        app_release(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        return 0;
+    case WM_MOUSEWHEEL: {
+        static int acc;
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(h, &p);
+        acc += GET_WHEEL_DELTA_WPARAM(wp);
+        while (acc >= WHEEL_DELTA)  { app_wheel(p.x, p.y, 1);  acc -= WHEEL_DELTA; }
+        while (acc <= -WHEEL_DELTA) { app_wheel(p.x, p.y, -1); acc += WHEEL_DELTA; }
+        return 0;
+    }
     case WM_MOUSEMOVE:
         if (!tracking) {
             TRACKMOUSEEVENT tme;
@@ -376,10 +473,34 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         tracking = 0;
         app_leave();
         return 0;
-    case WM_KEYDOWN:
-        if (wp == VK_SPACE) app_key(KEY_SPACE);
-        else if (wp == VK_ESCAPE) app_key(KEY_ESC);
-        else if (wp >= 'A' && wp <= 'Z') app_key((int)wp);
+    case WM_KEYDOWN: {
+        /* TranslateMessage has already queued the WM_CHAR of this key:
+         * deliver the text first, then the key (same order as on X11) */
+        MSG cm;
+        while (PeekMessageW(&cm, h, WM_CHAR, WM_CHAR, PM_REMOVE)) char_message(cm.wParam);
+        int shift = GetKeyState(VK_SHIFT) < 0;
+        switch (wp) {
+        case VK_SPACE:  app_key(KEY_SPACE); break;
+        case VK_ESCAPE: app_key(KEY_ESC); break;
+        case VK_RETURN: app_key(KEY_ENTER); break;
+        case VK_BACK:   app_key(KEY_BACKSPACE); break;
+        case VK_TAB:    app_key(shift ? KEY_BACKTAB : KEY_TAB); break;
+        case VK_LEFT:   app_key(KEY_LEFT); break;
+        case VK_RIGHT:  app_key(KEY_RIGHT); break;
+        case VK_UP:     app_key(KEY_UP); break;
+        case VK_DOWN:   app_key(KEY_DOWN); break;
+        case VK_HOME:   app_key(KEY_HOME); break;
+        case VK_END:    app_key(KEY_END); break;
+        case VK_DELETE: app_key(KEY_DELETE); break;
+        case VK_PRIOR:  app_key(KEY_PGUP); break;
+        case VK_NEXT:   app_key(KEY_PGDN); break;
+        default:
+            if (wp >= 'A' && wp <= 'Z') app_key((int)wp);
+        }
+        return 0;
+    }
+    case WM_CHAR:
+        char_message(wp);
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mm = (MINMAXINFO *)lp;

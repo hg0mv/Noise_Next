@@ -1,5 +1,5 @@
 # Noise Next
-VERSION  = 0.1-beta
+VERSION  = 0.2-beta
 APP      = noisenext
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra
@@ -21,7 +21,7 @@ $(APP): $(SRC) plat_x11.c $(HDR)
 WINCC    = x86_64-w64-mingw32-gcc
 WINDRES  = x86_64-w64-mingw32-windres
 WINFLAGS = -O2 -Wall -Wextra -static -mwindows
-WINLIBS  = -lgdi32 -luser32
+WINLIBS  = -lgdi32 -luser32 -lsetupapi -ladvapi32
 
 windows: $(APP).exe
 
@@ -51,7 +51,7 @@ dist-src:
 	mkdir -p $(DIST)
 	tar czf $(DIST)/$(APP)-$(VERSION)-src.tar.gz --transform 's,^,$(APP)-$(VERSION)/,' \
 	    $(SRC) $(HDR) plat_x11.c plat_win32.c $(APP).rc $(APP).ico $(APP).png $(APP).desktop \
-	    Makefile $(DOCS) docs/screenshot-timeline.png docs/screenshot-heatmap.png .gitignore
+	    Makefile $(DOCS) docs/screenshot-timeline.png docs/screenshot-heatmap.png docs/screenshot-profile.png docs/screenshot-settings.png .gitignore
 
 dist: dist-linux dist-windows dist-src
 	cd $(DIST) && sha256sum *.tar.gz *.zip > SHA256SUMS.txt

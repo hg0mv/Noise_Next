@@ -30,6 +30,17 @@ void plat_docs_dir(char *buf, size_t n);    /* where CSV files are saved */
 int  plat_replace_file(const char *tmp, const char *path);  /* atomic-ish rename */
 const char *plat_config_hint(void);     /* human readable config location */
 int  plat_mkdir(const char *path);      /* 0 = created or already exists */
+/* Calls cb(name, ud) for every entry of a directory except "." and "..";
+ * stops early when cb returns non-zero. Returns -1 if the directory cannot be read. */
+int  plat_list_dir(const char *dir, int (*cb)(const char *name, void *ud), void *ud);
+
+/* ---- serial port list ---- */
+typedef struct {
+    char path[256];     /* what goes into port=, e.g. /dev/serial/by-id/... or COM5 */
+    char label[256];    /* friendly name, e.g. "Silicon Labs ... Enhanced COM Port (COM5)" */
+    char dev[64];       /* short device name, e.g. ttyUSB0 or COM5 */
+} PlatPort;
+int  plat_list_ports(PlatPort *out, int max);   /* returns the number found */
 
 /* ---- serial port ---- */
 int  ser_open(const char *port, int baud, char *err, size_t n);
@@ -58,8 +69,13 @@ int  gfx_font_ascent(int font);
 void gfx_present(void);                 /* show the finished frame */
 
 /* ---- window + main loop ---- */
-/* app_key() gets ' ' for Space, 27 for Esc, 'A'..'Z' for letters */
-enum { KEY_SPACE = ' ', KEY_ESC = 27 };
+/* app_key() gets ' ' for Space, 27 for Esc, 'A'..'Z' for letters (layout
+ * independent, unshifted) and the KEY_ codes below for editing keys.
+ * app_char() gets the typed text as Unicode code points (no control
+ * characters). For one keystroke app_char() comes BEFORE app_key(). */
+enum { KEY_SPACE = ' ', KEY_ESC = 27, KEY_ENTER = 13, KEY_BACKSPACE = 8, KEY_TAB = 9,
+       KEY_LEFT = 0x100, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END,
+       KEY_DELETE, KEY_PGUP, KEY_PGDN, KEY_BACKTAB };
 
 typedef struct {
     const char  *title;
@@ -76,10 +92,13 @@ int plat_run(const PlatWindow *w);
 /* ---- callbacks implemented by the application ---- */
 void app_started(void);                 /* window is ready */
 void app_resize(int w, int h);
-void app_click(int x, int y);
+void app_click(int x, int y);           /* left button pressed */
+void app_release(int x, int y);         /* left button released */
+void app_wheel(int x, int y, int steps);/* mouse wheel: +1 up / away, -1 down */
 void app_motion(int x, int y);
 void app_leave(void);
 void app_key(int key);
+void app_char(unsigned codepoint);
 void app_close_request(void);
 void app_tick(void);                    /* called ~every 10 ms: measuring + redraw */
 int  app_should_quit(void);
