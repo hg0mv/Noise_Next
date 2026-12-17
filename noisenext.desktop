@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Noise Next
+Comment=HF noise floor logger for the Yaesu FT-891
+Comment[hu]=Rövidhullámú zajszint-naplózó Yaesu FT-891-hez
+Exec=noisenext
+Icon=noisenext
+Terminal=false
+Categories=HamRadio;Utility;
